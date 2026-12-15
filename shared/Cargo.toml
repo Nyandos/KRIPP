@@ -1,0 +1,22 @@
+[package]
+name = "kripp-shared"
+version = "0.1.0"
+edition = "2021"
+description = "Shared configuration and zero-overhead Win32 IPC for KRIPP and KROPP"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]

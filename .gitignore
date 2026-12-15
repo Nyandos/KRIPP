@@ -1,0 +1,10 @@
+/target
+logs/
+*.csv
+*.log
+*.mp4
+*.mkv
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
