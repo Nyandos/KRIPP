@@ -178,3 +178,101 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
         set_res
     }
 }
+
+const RUN_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "KRIPP";
+
+/// Checks whether `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\KRIPP` is registered.
+pub fn is_kripp_startup_enabled() -> bool {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+
+    let subkey: Vec<u16> = OsStr::new(RUN_REG_PATH)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let val_name: Vec<u16> = OsStr::new(RUN_VALUE_NAME)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let exists = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        exists
+    }
+}
+
+/// Registers or removes `kripp.exe` (sibling of `kropp.exe`) in `HKCU\...\Run` for Windows startup.
+pub fn set_kripp_startup_enabled(enable: bool) -> Result<(), String> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = OsStr::new(RUN_REG_PATH)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let val_name: Vec<u16> = OsStr::new(RUN_VALUE_NAME)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .ok()
+        .map_err(|e| format!("Failed to open Run registry key: {e}"))?;
+
+        let res = if enable {
+            let kripp_path = kripp_shared::ipc::sibling_exe_path("kripp.exe")
+                .ok_or_else(|| "Could not locate kripp.exe".to_string())?;
+            let quoted = format!("\"{}\"", kripp_path.to_string_lossy());
+            let data_u16: Vec<u16> = OsStr::new(&quoted)
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let bytes = std::slice::from_raw_parts(
+                data_u16.as_ptr() as *const u8,
+                data_u16.len() * size_of::<u16>(),
+            );
+            RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes))
+                .ok()
+                .map_err(|e| format!("Failed to register startup entry: {e}"))
+        } else {
+            let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            Ok(())
+        };
+
+        let _ = RegCloseKey(hkey);
+        res
+    }
+}

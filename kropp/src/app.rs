@@ -128,6 +128,7 @@ pub struct KroppApp {
     form: ConfigForm,
     mic_devices: Vec<AudioInputDevice>,
     kripp_running: bool,
+    startup_enabled: bool,
     last_status_check: Instant,
     next_check_interval: Duration,
     feedback: Option<Feedback>,
@@ -151,6 +152,7 @@ impl KroppApp {
         };
 
         let mic_devices = audio_devices::list_mic_devices().unwrap_or_default();
+        let startup_enabled = win_dialog::is_kripp_startup_enabled();
         let (worker_tx, worker_rx) = mpsc::channel();
         let repaint_ctx = cc.egui_ctx.clone();
         let player = ClipPlayer::spawn(Arc::new(move || repaint_ctx.request_repaint()));
@@ -161,6 +163,7 @@ impl KroppApp {
             form: ConfigForm::from_config(&cfg),
             mic_devices,
             kripp_running: ipc::is_kripp_running(),
+            startup_enabled,
             last_status_check: Instant::now(),
             next_check_interval: STATUS_POLL_INTERVAL,
             feedback: initial_feedback,
@@ -1164,6 +1167,29 @@ impl KroppApp {
                             .color(TEXT_MUTED),
                     );
                 });
+            });
+
+            // Windows Startup registration (HKCU\...\Run)
+            field_row(ui, "Startup", |ui| {
+                if ui
+                    .checkbox(&mut self.startup_enabled, "Start with Windows")
+                    .changed()
+                {
+                    match win_dialog::set_kripp_startup_enabled(self.startup_enabled) {
+                        Ok(()) => {
+                            let msg = if self.startup_enabled {
+                                "Added KRIPP to Windows startup"
+                            } else {
+                                "Removed KRIPP from Windows startup"
+                            };
+                            self.feedback = Some(Feedback::Success(msg.to_string()));
+                        }
+                        Err(err) => {
+                            self.startup_enabled = win_dialog::is_kripp_startup_enabled();
+                            self.feedback = Some(Feedback::Error(err));
+                        }
+                    }
+                }
             });
         });
     }

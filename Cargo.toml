@@ -64,6 +64,9 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+[build-dependencies]
+winresource = "0.1"
+
 [profile.release]
 lto = "thin"
 opt-level = 3
