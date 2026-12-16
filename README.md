@@ -29,7 +29,7 @@ KRIPP/
 │   └── tray.rs     # System tray & Win32 IPC loop
 ├── kropp/          # kropp: companion settings & clip trimmer GUI (eframe/egui, IMFMediaEngine)
 ├── shared/         # kripp-shared: TOML config, audio device enumeration, chime synth, Win32 IPC
-└── tools/          # PowerShell telemetry scripts for CPU/memory/disk overhead measurement
+└── assets/         # Application icons (embedded into kripp.exe / kropp.exe at build time)
 ```
 
 ## Build
@@ -42,15 +42,6 @@ cargo build --release --workspace
 ```
 
 The release binaries are output to `target\release\kripp.exe` and `target\release\kropp.exe`. Place them in the same folder so `kropp` can start, stop, and hot-reload `kripp`.
-
-## Telemetry
-
-To measure resident CPU, memory, and disk footprint while recording:
-
-```powershell
-.\tools\telemetry.ps1
-.\tools\telemetry_summary.ps1
-```
 
 ## License
 
