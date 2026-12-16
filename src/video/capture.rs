@@ -1,7 +1,9 @@
 use anyhow::{anyhow, Context, Result};
-use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -21,8 +23,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput,
-    IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_NOT_FOUND,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
@@ -35,18 +36,6 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
-/// Number of DXGI `ACCESS_LOST` events within [`DXGI_FALLBACK_WINDOW`] that triggers
-/// automatic seamless fallback to Windows.Graphics.Capture (WGC).
-const DXGI_FALLBACK_THRESHOLD: usize = 3;
-/// Sliding time window for counting repeated DXGI `ACCESS_LOST` storms (e.g. FSE games).
-const DXGI_FALLBACK_WINDOW: Duration = Duration::from_secs(2);
-/// Initial delay before retrying `DuplicateOutput` after `DXGI_ERROR_ACCESS_LOST`.
-const DXGI_INITIAL_BACKOFF: Duration = Duration::from_millis(150);
-/// Maximum exponential backoff delay for DXGI re-acquisition retries.
-const DXGI_MAX_BACKOFF: Duration = Duration::from_millis(1500);
-/// Minimum interval between DXGI `ACCESS_LOST` warning log lines (prevents 60Hz log spam).
-const DXGI_LOG_MIN_INTERVAL: Duration = Duration::from_secs(5);
-
 /// A GPU-resident video frame returned by a [`VideoSource`].
 ///
 /// The underlying texture lives in VRAM (`D3D11_USAGE_DEFAULT`) and can be passed
@@ -57,15 +46,11 @@ pub struct CapturedFrame {
     pub height: u32,
     pub format: DXGI_FORMAT,
     /// True if a new desktop image arrived; false if the previous GPU frame was reused
-    /// (e.g. static desktop on timeout) to sustain constant 60fps CFR.
+    /// (e.g. static desktop) to sustain constant 60fps CFR.
     pub is_new_frame: bool,
 }
 
-/// Extensible video capture source abstraction.
-///
-/// Supports both [`DxgiDesktopCapture`] (DXGI Desktop Duplication), [`WgcMonitorCapture`]
-/// (Windows.Graphics.Capture zero-copy monitor capture), and [`AdaptiveMonitorCapture`]
-/// (auto-switching DXGI -> WGC seamlessly on Exclusive Fullscreen `ACCESS_LOST` storms).
+/// Extensible video capture source abstraction backed by zero-copy [`WgcMonitorCapture`].
 pub trait VideoSource {
     fn width(&self) -> u32;
     fn height(&self) -> u32;
@@ -75,8 +60,8 @@ pub trait VideoSource {
     fn acquire_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>>;
 }
 
-/// Reusable GPU VRAM texture cache so we can immediately release DXGI / WGC capture
-/// frames and re-submit the last captured VRAM surface on static frames for 60fps CFR.
+/// Reusable GPU VRAM texture cache so we can immediately release WGC capture frames
+/// and re-submit the last captured VRAM surface on static frames for steady 60fps CFR.
 struct CachedGpuFrame {
     texture: Option<ID3D11Texture2D>,
     width: u32,
@@ -197,358 +182,16 @@ impl CachedGpuFrame {
     }
 }
 
-/// Tracks DXGI `ACCESS_LOST` retry backoff, log rate-limiting, and sliding-window
-/// storm detection (used to decide when to fall back to WGC).
-#[derive(Debug)]
-pub(crate) struct AccessLostTracker {
-    window: Duration,
-    threshold: usize,
-    initial_backoff: Duration,
-    max_backoff: Duration,
-    log_min_interval: Duration,
-    recent_events: VecDeque<Instant>,
-    current_backoff: Duration,
-    next_retry_at: Option<Instant>,
-    last_log_at: Option<Instant>,
-    suppressed_logs: u64,
-}
-
-impl AccessLostTracker {
-    pub(crate) fn new() -> Self {
-        Self::with_params(
-            DXGI_FALLBACK_WINDOW,
-            DXGI_FALLBACK_THRESHOLD,
-            DXGI_INITIAL_BACKOFF,
-            DXGI_MAX_BACKOFF,
-            DXGI_LOG_MIN_INTERVAL,
-        )
-    }
-
-    pub(crate) fn with_params(
-        window: Duration,
-        threshold: usize,
-        initial_backoff: Duration,
-        max_backoff: Duration,
-        log_min_interval: Duration,
-    ) -> Self {
-        Self {
-            window,
-            threshold,
-            initial_backoff,
-            max_backoff,
-            log_min_interval,
-            recent_events: VecDeque::new(),
-            current_backoff: initial_backoff,
-            next_retry_at: None,
-            last_log_at: None,
-            suppressed_logs: 0,
-        }
-    }
-
-    fn prune(&mut self, now: Instant) {
-        while let Some(&front) = self.recent_events.front() {
-            if now.saturating_duration_since(front) > self.window {
-                self.recent_events.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    /// Records a DXGI `ACCESS_LOST` event at `now`.
-    /// Returns `(should_log, suppressed_count_since_last_log, should_fallback_to_wgc)`.
-    pub(crate) fn record_access_lost(&mut self, now: Instant) -> (bool, u64, bool) {
-        self.prune(now);
-        self.recent_events.push_back(now);
-
-        let backoff = self.current_backoff;
-        self.next_retry_at = Some(now + backoff);
-        self.current_backoff = (self.current_backoff.saturating_mul(2)).min(self.max_backoff);
-
-        let should_log = match self.last_log_at {
-            None => true,
-            Some(prev) => now.saturating_duration_since(prev) >= self.log_min_interval,
-        };
-        let suppressed = if should_log {
-            self.last_log_at = Some(now);
-            std::mem::take(&mut self.suppressed_logs)
-        } else {
-            self.suppressed_logs = self.suppressed_logs.saturating_add(1);
-            0
-        };
-
-        let should_fallback = self.recent_events.len() >= self.threshold;
-        (should_log, suppressed, should_fallback)
-    }
-
-    /// True if backoff has elapsed and DXGI is allowed to retry `DuplicateOutput`.
-    pub(crate) fn can_retry(&self, now: Instant) -> bool {
-        match self.next_retry_at {
-            None => true,
-            Some(t) => now >= t,
-        }
-    }
-
-    /// Resets exponential backoff after a real desktop frame is acquired cleanly.
-    pub(crate) fn record_success(&mut self) {
-        self.current_backoff = self.initial_backoff;
-        self.next_retry_at = None;
-    }
-
-    /// Schedules a backoff retry after a failed `DuplicateOutput` attempt and counts it
-    /// toward the sliding fallback window so persistent `DuplicateOutput` failures (e.g.
-    /// exclusive fullscreen or UAC blocking DXGI) also trigger seamless WGC fallback.
-    pub(crate) fn record_reacquire_failure(&mut self, now: Instant) {
-        self.prune(now);
-        self.recent_events.push_back(now);
-        let backoff = self.current_backoff;
-        self.next_retry_at = Some(now + backoff);
-        self.current_backoff = (self.current_backoff.saturating_mul(2)).min(self.max_backoff);
-    }
-
-    pub(crate) fn recent_count(&mut self, now: Instant) -> usize {
-        self.prune(now);
-        self.recent_events.len()
-    }
-}
-
-/// Zero-copy DXGI Desktop Duplication capturer backed by a dedicated D3D11 device.
-///
-/// Handles `DXGI_ERROR_WAIT_TIMEOUT` (reusing the last VRAM frame for steady 60fps CFR)
-/// and `DXGI_ERROR_ACCESS_LOST` with exponential retry backoff and rate-limited logging.
-pub struct DxgiDesktopCapture {
-    monitor_index: u32,
-    monitor_handle: HMONITOR,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    duplication: Option<IDXGIOutputDuplication>,
-    cache: CachedGpuFrame,
-    output_width: u32,
-    output_height: u32,
-    access_lost: AccessLostTracker,
-}
-
-impl DxgiDesktopCapture {
-    /// Creates a new DXGI Desktop Duplication capturer on `monitor_index` (`0` = primary).
-    pub fn new(monitor_index: u32) -> Result<Self> {
-        let (adapter, output) = find_adapter_and_output(monitor_index)?;
-        let (output_width, output_height, monitor_handle) = get_output_info(&output)?;
-        let (device, context) = create_multithreaded_d3d11_device(&adapter)?;
-        let duplication = create_duplication(&device, &output)?;
-
-        log::info!(
-            "DXGI Desktop Duplication initialized on monitor {} ({}x{})",
-            monitor_index,
-            output_width,
-            output_height
-        );
-
-        Ok(Self {
-            monitor_index,
-            monitor_handle,
-            device,
-            context,
-            duplication: Some(duplication),
-            cache: CachedGpuFrame::new(),
-            output_width,
-            output_height,
-            access_lost: AccessLostTracker::new(),
-        })
-    }
-
-    fn new_on_device(
-        monitor_index: u32,
-        monitor_handle: HMONITOR,
-        output: &IDXGIOutput,
-        output_width: u32,
-        output_height: u32,
-        device: ID3D11Device,
-        context: ID3D11DeviceContext,
-    ) -> Result<Self> {
-        let duplication = create_duplication(&device, output)?;
-        log::info!(
-            "DXGI Desktop Duplication initialized on monitor {} ({}x{})",
-            monitor_index,
-            output_width,
-            output_height
-        );
-        Ok(Self {
-            monitor_index,
-            monitor_handle,
-            device,
-            context,
-            duplication: Some(duplication),
-            cache: CachedGpuFrame::new(),
-            output_width,
-            output_height,
-            access_lost: AccessLostTracker::new(),
-        })
-    }
-
-    pub fn monitor_handle(&self) -> HMONITOR {
-        self.monitor_handle
-    }
-
-    /// True when DXGI has encountered repeated `ACCESS_LOST` events inside the sliding
-    /// window (characteristic of Exclusive Fullscreen games like Overwatch).
-    pub fn should_fallback_to_wgc(&mut self) -> bool {
-        self.access_lost.recent_count(Instant::now()) >= DXGI_FALLBACK_THRESHOLD
-    }
-
-    fn handle_access_lost(&mut self, reason: &str) {
-        self.duplication = None;
-        let now = Instant::now();
-        let (should_log, suppressed, _should_fallback) = self.access_lost.record_access_lost(now);
-        if should_log {
-            if suppressed > 0 {
-                log::warn!(
-                    "DXGI_ERROR_ACCESS_LOST ({reason}; {suppressed} similar event(s) suppressed); retrying with backoff"
-                );
-            } else {
-                log::warn!(
-                    "DXGI_ERROR_ACCESS_LOST ({reason}); retrying with backoff"
-                );
-            }
-        }
-    }
-
-    fn try_reacquire_duplication(&mut self) -> Result<()> {
-        let now = Instant::now();
-        if !self.access_lost.can_retry(now) {
-            return Err(anyhow!("DXGI re-acquire backing off"));
-        }
-
-        self.duplication = None;
-        match (|| -> Result<(IDXGIOutputDuplication, u32, u32, HMONITOR)> {
-            let (_adapter, output) = find_adapter_and_output(self.monitor_index)?;
-            let (w, h, hmon) = get_output_info(&output)?;
-            let dup = create_duplication(&self.device, &output)?;
-            Ok((dup, w, h, hmon))
-        })() {
-            Ok((dup, w, h, hmon)) => {
-                self.output_width = w;
-                self.output_height = h;
-                self.monitor_handle = hmon;
-                self.duplication = Some(dup);
-                log::debug!(
-                    "DXGI Desktop Duplication re-acquired on monitor {} ({}x{})",
-                    self.monitor_index,
-                    w,
-                    h
-                );
-                Ok(())
-            }
-            Err(e) => {
-                self.access_lost.record_reacquire_failure(now);
-                Err(e)
-            }
-        }
-    }
-}
-
-impl VideoSource for DxgiDesktopCapture {
-    fn width(&self) -> u32 {
-        self.output_width
-    }
-
-    fn height(&self) -> u32 {
-        self.output_height
-    }
-
-    fn device(&self) -> &ID3D11Device {
-        &self.device
-    }
-
-    fn context(&self) -> &ID3D11DeviceContext {
-        &self.context
-    }
-
-    fn backend_name(&self) -> &'static str {
-        "DXGI Desktop Duplication"
-    }
-
-    fn acquire_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
-        if self.duplication.is_none() {
-            if let Err(e) = self.try_reacquire_duplication() {
-                log::trace!("DXGI duplication unavailable: {e:#}");
-                return Ok(self.cache.reuse_last());
-            }
-        }
-
-        let dup = match self.duplication.as_ref() {
-            Some(d) => d.clone(),
-            None => return Ok(self.cache.reuse_last()),
-        };
-
-        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut desktop_resource = None;
-
-        let acquire_res =
-            unsafe { dup.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_resource) };
-
-        match acquire_res {
-            Ok(()) => {
-                let copy_res: Result<CapturedFrame> = (|| {
-                    let res = desktop_resource
-                        .ok_or_else(|| anyhow!("AcquireNextFrame succeeded without a resource"))?;
-                    let desktop_tex: ID3D11Texture2D = res
-                        .cast()
-                        .context("failed to cast DXGI desktop resource to ID3D11Texture2D")?;
-
-                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-                    unsafe {
-                        desktop_tex.GetDesc(&mut src_desc);
-                    }
-
-                    self.output_width = src_desc.Width;
-                    self.output_height = src_desc.Height;
-                    self.cache.copy_from_gpu(
-                        &self.device,
-                        &self.context,
-                        &desktop_tex,
-                        src_desc.Width,
-                        src_desc.Height,
-                        &src_desc,
-                    )
-                })();
-
-                let release_res = unsafe { dup.ReleaseFrame() };
-                if let Err(e) = release_res {
-                    if e.code() == DXGI_ERROR_ACCESS_LOST {
-                        self.handle_access_lost("ReleaseFrame");
-                    } else {
-                        log::debug!("DXGI ReleaseFrame error: {e:?}");
-                    }
-                }
-
-                let frame = copy_res?;
-                self.access_lost.record_success();
-                Ok(Some(frame))
-            }
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                // Screen did not change during timeout_ms; re-submit the last captured
-                // VRAM frame so we sustain steady constant-frame-rate (CFR) output.
-                Ok(self.cache.reuse_last())
-            }
-            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                self.handle_access_lost("mode switch / fullscreen / UAC");
-                Ok(self.cache.reuse_last())
-            }
-            Err(e) => {
-                self.handle_access_lost(&format!("AcquireNextFrame {:?}", e.code()));
-                Ok(self.cache.reuse_last())
-            }
-        }
-    }
-}
-
 /// Zero-copy Windows.Graphics.Capture (WGC) monitor capturer using
 /// `IGraphicsCaptureItemInterop::CreateForMonitor` + `Direct3D11CaptureFramePool::CreateFreeThreaded`
 /// + `IDirect3DDxgiInterfaceAccess`, sharing the exact same `ID3D11Device` as the GPU encoder.
 ///
 /// Works seamlessly across desktop, borderless, and Exclusive Fullscreen (FSE) games on
-/// Windows 11 with zero yellow capture border (`SetIsBorderRequired(false)`).
+/// Windows 11 with zero yellow capture border (`SetIsBorderRequired(false)`) and automatic
+/// session recovery on OS `GraphicsCaptureItem::Closed` events (sleep/lock/mode-switch).
 pub struct WgcMonitorCapture {
+    monitor_index: u32,
+    monitor_handle: HMONITOR,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt_device: IDirect3DDevice,
@@ -557,26 +200,19 @@ pub struct WgcMonitorCapture {
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
     border_disabled: bool,
+    item_closed: Arc<AtomicBool>,
+    last_recreate_attempt: Option<Instant>,
     cache: CachedGpuFrame,
 }
 
 impl WgcMonitorCapture {
-    /// Creates a standalone WGC monitor capturer on `monitor_index` (`0` = primary),
-    /// creating its own multithread-protected D3D11 device on the monitor's GPU adapter.
+    /// Creates a WGC monitor capturer on `monitor_index` (`0` = primary),
+    /// creating a multithread-protected D3D11 device on the monitor's GPU adapter.
     pub fn new(monitor_index: u32) -> Result<Self> {
         let (adapter, output) = find_adapter_and_output(monitor_index)?;
         let (_w, _h, monitor_handle) = get_output_info(&output)?;
         let (device, context) = create_multithreaded_d3d11_device(&adapter)?;
-        Self::new_on_device(monitor_handle, device, context)
-    }
 
-    /// Creates a WGC monitor capturer bound to an existing `ID3D11Device` so capture,
-    /// `ID3D11VideoProcessor`, and `IMFDXGIDeviceManager` stay 100% zero-copy in VRAM.
-    pub fn new_on_device(
-        monitor_handle: HMONITOR,
-        device: ID3D11Device,
-        context: ID3D11DeviceContext,
-    ) -> Result<Self> {
         let dxgi_device: IDXGIDevice = device
             .cast()
             .context("failed to cast ID3D11Device -> IDXGIDevice for WGC")?;
@@ -586,6 +222,45 @@ impl WgcMonitorCapture {
             .cast()
             .context("failed to cast WinRT Direct3D device to IDirect3DDevice")?;
 
+        let (item, frame_pool, session, size, border_disabled, item_closed) =
+            Self::create_capture_session(&winrt_device, monitor_handle)?;
+
+        log::info!(
+            "Windows.Graphics.Capture (WGC) initialized on monitor {} ({}x{}, borderless={})",
+            monitor_index,
+            size.Width,
+            size.Height,
+            border_disabled
+        );
+
+        Ok(Self {
+            monitor_index,
+            monitor_handle,
+            device,
+            context,
+            winrt_device,
+            _item: item,
+            frame_pool,
+            session,
+            pool_size: size,
+            border_disabled,
+            item_closed,
+            last_recreate_attempt: None,
+            cache: CachedGpuFrame::new(),
+        })
+    }
+
+    fn create_capture_session(
+        winrt_device: &IDirect3DDevice,
+        monitor_handle: HMONITOR,
+    ) -> Result<(
+        GraphicsCaptureItem,
+        Direct3D11CaptureFramePool,
+        GraphicsCaptureSession,
+        SizeInt32,
+        bool,
+        Arc<AtomicBool>,
+    )> {
         let interop: IGraphicsCaptureItemInterop =
             windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                 .context("failed to get IGraphicsCaptureItemInterop activation factory")?;
@@ -601,10 +276,21 @@ impl WgcMonitorCapture {
             ));
         }
 
+        let item_closed = Arc::new(AtomicBool::new(false));
+        let closed_flag = Arc::clone(&item_closed);
+        let handler = TypedEventHandler::new(
+            move |_sender: &Option<GraphicsCaptureItem>,
+                  _args: &Option<windows::core::IInspectable>| {
+                closed_flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        let _ = item.Closed(&handler);
+
         // CreateFreeThreaded delivers frames on an internal DWM worker pool without needing
         // a WinRT DispatcherQueue on our capture thread.
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &winrt_device,
+            winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2,
             size,
@@ -629,24 +315,50 @@ impl WgcMonitorCapture {
             .StartCapture()
             .context("GraphicsCaptureSession::StartCapture failed")?;
 
-        log::info!(
-            "Windows.Graphics.Capture (WGC) initialized ({}x{}, borderless={})",
-            size.Width,
-            size.Height,
-            border_disabled
-        );
+        Ok((item, frame_pool, session, size, border_disabled, item_closed))
+    }
 
-        Ok(Self {
-            device,
-            context,
-            winrt_device,
-            _item: item,
-            frame_pool,
-            session,
-            pool_size: size,
-            border_disabled,
-            cache: CachedGpuFrame::new(),
-        })
+    /// Rebuilds the WGC capture session after `GraphicsCaptureItem::Closed` (e.g. monitor
+    /// sleep/wake, lock screen, UAC, or display mode switch).
+    fn try_recreate_session(&mut self) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_recreate_attempt {
+            if now.saturating_duration_since(prev) < Duration::from_millis(500) {
+                return;
+            }
+        }
+        self.last_recreate_attempt = Some(now);
+
+        let hmon = find_adapter_and_output(self.monitor_index)
+            .ok()
+            .and_then(|(_, out)| get_output_info(&out).ok())
+            .map(|(_, _, h)| h)
+            .unwrap_or(self.monitor_handle);
+
+        match Self::create_capture_session(&self.winrt_device, hmon) {
+            Ok((item, frame_pool, session, size, border_disabled, item_closed)) => {
+                let _ = self.session.Close();
+                let _ = self.frame_pool.Close();
+                self.monitor_handle = hmon;
+                self._item = item;
+                self.frame_pool = frame_pool;
+                self.session = session;
+                self.pool_size = size;
+                self.border_disabled = border_disabled;
+                self.item_closed = item_closed;
+                log::info!(
+                    "WGC session closed by OS (sleep/lock/mode-switch); recreated seamlessly ({}x{}, borderless={})",
+                    size.Width,
+                    size.Height,
+                    border_disabled
+                );
+            }
+            Err(e) => {
+                log::debug!(
+                    "WGC session recreate deferred (display may still be off/locked): {e:#}"
+                );
+            }
+        }
     }
 
     /// True if `GraphicsCaptureSession::SetIsBorderRequired(false)` succeeded (no yellow border).
@@ -689,6 +401,10 @@ impl VideoSource for WgcMonitorCapture {
     }
 
     fn acquire_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+        if self.item_closed.load(Ordering::Acquire) {
+            self.try_recreate_session();
+        }
+
         let mut latest = self.drain_latest_frame();
 
         // Only wait for a frame if we haven't captured any frame yet (startup).
@@ -785,174 +501,6 @@ impl Drop for WgcMonitorCapture {
     }
 }
 
-enum ActiveBackend {
-    Dxgi(DxgiDesktopCapture),
-    Wgc(WgcMonitorCapture),
-}
-
-/// Adaptive monitor capture that starts on DXGI Desktop Duplication and seamlessly
-/// falls back to zero-copy Windows.Graphics.Capture (WGC) on the **same `ID3D11Device`**
-/// if DXGI fails on startup (e.g. game already in Exclusive Fullscreen) or hits repeated
-/// `DXGI_ERROR_ACCESS_LOST` storms (`>= 3` within 2s).
-///
-/// Because both backends share the exact same `ID3D11Device`, switching from DXGI to WGC
-/// requires zero encoder restart and drops zero GOPs.
-pub struct AdaptiveMonitorCapture {
-    monitor_index: u32,
-    monitor_handle: HMONITOR,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    backend: ActiveBackend,
-    wgc_attempted_and_failed: bool,
-}
-
-impl AdaptiveMonitorCapture {
-    /// Initializes monitor capture on `monitor_index` (`0` = primary), starting with
-    /// DXGI Desktop Duplication and falling back immediately to WGC if DXGI cannot attach
-    /// (for instance when a game is already running in Exclusive Fullscreen).
-    pub fn new(monitor_index: u32) -> Result<Self> {
-        let (adapter, output) = find_adapter_and_output(monitor_index)?;
-        let (output_width, output_height, monitor_handle) = get_output_info(&output)?;
-        let (device, context) = create_multithreaded_d3d11_device(&adapter)?;
-
-        match DxgiDesktopCapture::new_on_device(
-            monitor_index,
-            monitor_handle,
-            &output,
-            output_width,
-            output_height,
-            device.clone(),
-            context.clone(),
-        ) {
-            Ok(dxgi) => Ok(Self {
-                monitor_index,
-                monitor_handle,
-                device,
-                context,
-                backend: ActiveBackend::Dxgi(dxgi),
-                wgc_attempted_and_failed: false,
-            }),
-            Err(dxgi_err) => {
-                log::warn!(
-                    "DXGI Desktop Duplication unavailable at startup ({dxgi_err:#}); starting directly with Windows.Graphics.Capture (WGC)"
-                );
-                let wgc = WgcMonitorCapture::new_on_device(
-                    monitor_handle,
-                    device.clone(),
-                    context.clone(),
-                )
-                .with_context(|| {
-                    format!("both DXGI ({dxgi_err:#}) and WGC fallback failed on monitor {monitor_index}")
-                })?;
-                Ok(Self {
-                    monitor_index,
-                    monitor_handle,
-                    device,
-                    context,
-                    backend: ActiveBackend::Wgc(wgc),
-                    wgc_attempted_and_failed: false,
-                })
-            }
-        }
-    }
-
-    /// Switches from DXGI Desktop Duplication to zero-copy WGC on the same D3D11 device,
-    /// preserving the last cached GPU frame for uninterrupted 60fps CFR output.
-    fn switch_to_wgc(&mut self) {
-        if self.wgc_attempted_and_failed {
-            return;
-        }
-        // Refresh HMONITOR in case display topology changed, falling back to stored handle.
-        let hmon = find_adapter_and_output(self.monitor_index)
-            .ok()
-            .and_then(|(_, out)| get_output_info(&out).ok())
-            .map(|(_, _, h)| h)
-            .unwrap_or(self.monitor_handle);
-        self.monitor_handle = hmon;
-
-        // Preserve any last cached VRAM texture across the backend handoff so even the
-        // very first tick after switching never drops a frame.
-        let prev_cache = match &mut self.backend {
-            ActiveBackend::Dxgi(dxgi) => CachedGpuFrame {
-                texture: dxgi.cache.texture.clone(),
-                width: dxgi.cache.width,
-                height: dxgi.cache.height,
-                format: dxgi.cache.format,
-            },
-            ActiveBackend::Wgc(_) => return,
-        };
-
-        match WgcMonitorCapture::new_on_device(
-            self.monitor_handle,
-            self.device.clone(),
-            self.context.clone(),
-        ) {
-            Ok(mut wgc) => {
-                wgc.cache = prev_cache;
-                log::info!(
-                    "Switched monitor {} capture seamlessly from DXGI Desktop Duplication to Windows.Graphics.Capture (WGC, borderless={})",
-                    self.monitor_index,
-                    wgc.is_border_disabled()
-                );
-                self.backend = ActiveBackend::Wgc(wgc);
-            }
-            Err(e) => {
-                self.wgc_attempted_and_failed = true;
-                log::warn!(
-                    "WGC fallback failed to initialize ({e:#}); continuing on backed-off DXGI Desktop Duplication"
-                );
-            }
-        }
-    }
-}
-
-impl VideoSource for AdaptiveMonitorCapture {
-    fn width(&self) -> u32 {
-        match &self.backend {
-            ActiveBackend::Dxgi(d) => d.width(),
-            ActiveBackend::Wgc(w) => w.width(),
-        }
-    }
-
-    fn height(&self) -> u32 {
-        match &self.backend {
-            ActiveBackend::Dxgi(d) => d.height(),
-            ActiveBackend::Wgc(w) => w.height(),
-        }
-    }
-
-    fn device(&self) -> &ID3D11Device {
-        &self.device
-    }
-
-    fn context(&self) -> &ID3D11DeviceContext {
-        &self.context
-    }
-
-    fn backend_name(&self) -> &'static str {
-        match &self.backend {
-            ActiveBackend::Dxgi(d) => d.backend_name(),
-            ActiveBackend::Wgc(w) => w.backend_name(),
-        }
-    }
-
-    fn acquire_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
-        match &mut self.backend {
-            ActiveBackend::Dxgi(dxgi) => {
-                let res = dxgi.acquire_frame(timeout_ms);
-                if dxgi.should_fallback_to_wgc() {
-                    self.switch_to_wgc();
-                    if let ActiveBackend::Wgc(wgc) = &mut self.backend {
-                        return wgc.acquire_frame(timeout_ms);
-                    }
-                }
-                res
-            }
-            ActiveBackend::Wgc(wgc) => wgc.acquire_frame(timeout_ms),
-        }
-    }
-}
-
 fn find_adapter_and_output(monitor_index: u32) -> Result<(IDXGIAdapter1, IDXGIOutput)> {
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 failed")?;
@@ -1037,13 +585,6 @@ fn create_multithreaded_d3d11_device(
     }
 
     Ok((device, context))
-}
-
-fn create_duplication(device: &ID3D11Device, output: &IDXGIOutput) -> Result<IDXGIOutputDuplication> {
-    let output1: IDXGIOutput1 = output
-        .cast()
-        .context("failed to cast IDXGIOutput -> IDXGIOutput1")?;
-    unsafe { output1.DuplicateOutput(device) }.context("IDXGIOutput1::DuplicateOutput failed")
 }
 
 /// High-resolution frame pacer using a Win32 high-resolution waitable timer

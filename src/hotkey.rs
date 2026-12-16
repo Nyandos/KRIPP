@@ -2,10 +2,11 @@ use crate::config::HotkeyConfig;
 use anyhow::{anyhow, Context, Result};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VK_DELETE, VK_END, VK_F1, VK_HOME, VK_INSERT, VK_NEXT, VK_NUMPAD0,
-    VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
-    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_SCROLL, VK_SNAPSHOT, VK_SPACE,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_DELETE, VK_END, VK_F1, VK_HOME, VK_INSERT, VK_NEXT,
+    VK_NUMPAD0, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_SCROLL,
+    VK_SNAPSHOT, VK_SPACE,
 };
 
 /// Win32 hotkey ID used for triggering a replay clip save.
@@ -106,35 +107,100 @@ pub fn parse_virtual_key(key: &str) -> Result<u32> {
     }
 }
 
-/// RAII wrapper around a Win32 global hotkey registered on an `HWND` (or thread if `HWND(0)`).
+/// RAII wrapper around a Win32 global hotkey (single key or dual-key chord like `Alt+T+L`).
 pub struct RegisteredHotkey {
     hwnd: HWND,
     id: i32,
+    secondary_id: Option<i32>,
+    primary_vk: u32,
+    secondary_vk: Option<u32>,
 }
 
 impl RegisteredHotkey {
     pub fn register(hwnd: HWND, id: i32, config: &HotkeyConfig) -> Result<Self> {
-        let (mods, vk) = parse_hotkey(config)?;
+        let (mods, vk1) = parse_hotkey(config)?;
+        let vk2 = match config.normalized_secondary_key() {
+            Some(k2) => {
+                let parsed = parse_virtual_key(&k2)?;
+                if parsed == vk1 {
+                    return Err(anyhow!("secondary hotkey key must differ from primary key"));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+
         unsafe {
-            RegisterHotKey(hwnd, id, mods, vk).with_context(|| {
+            RegisterHotKey(hwnd, id, mods, vk1).with_context(|| {
                 format!(
                     "RegisterHotKey failed for '{}' (is another app already using this shortcut?)",
                     config.display_string()
                 )
             })?;
         }
-        Ok(Self { hwnd, id })
+
+        let secondary_id = if let Some(vk2_val) = vk2 {
+            let sec_id = id + 1;
+            if let Err(err) = unsafe { RegisterHotKey(hwnd, sec_id, mods, vk2_val) } {
+                unsafe {
+                    let _ = UnregisterHotKey(hwnd, id);
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "RegisterHotKey failed for secondary key in '{}'",
+                        config.display_string()
+                    )
+                });
+            }
+            Some(sec_id)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            hwnd,
+            id,
+            secondary_id,
+            primary_vk: vk1,
+            secondary_vk: vk2,
+        })
     }
 
     pub fn id(&self) -> i32 {
         self.id
     }
+
+    /// Returns `true` if a `WM_HOTKEY` with `hotkey_id` satisfies this hotkey (including
+    /// verifying the companion key is simultaneously held when a `secondary_key` is set).
+    pub fn matches_wm_hotkey(&self, hotkey_id: i32) -> bool {
+        match (self.secondary_id, self.secondary_vk) {
+            (None, None) => hotkey_id == self.id,
+            (Some(sec_id), Some(vk2)) => {
+                if hotkey_id == self.id {
+                    is_vk_pressed(vk2)
+                } else if hotkey_id == sec_id {
+                    is_vk_pressed(self.primary_vk)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+fn is_vk_pressed(vk: u32) -> bool {
+    let state = unsafe { GetAsyncKeyState(vk as i32) };
+    (state as u16 & 0x8000) != 0
 }
 
 impl Drop for RegisteredHotkey {
     fn drop(&mut self) {
         unsafe {
             let _ = UnregisterHotKey(self.hwnd, self.id);
+            if let Some(sec_id) = self.secondary_id {
+                let _ = UnregisterHotKey(self.hwnd, sec_id);
+            }
         }
     }
 }
@@ -156,6 +222,7 @@ mod tests {
         let cfg = HotkeyConfig {
             modifiers: vec!["Ctrl".into(), "Shift".into()],
             key: "F10".into(),
+            secondary_key: None,
         };
         let (mods, vk) = parse_hotkey(&cfg).unwrap();
         assert_eq!(mods, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT);
@@ -167,12 +234,14 @@ mod tests {
         let bad_mod = HotkeyConfig {
             modifiers: vec!["Hyper".into()],
             key: "T".into(),
+            secondary_key: None,
         };
         assert!(parse_hotkey(&bad_mod).is_err());
 
         let bad_key = HotkeyConfig {
             modifiers: vec!["Alt".into()],
             key: "NotARealKey".into(),
+            secondary_key: None,
         };
         assert!(parse_hotkey(&bad_key).is_err());
     }

@@ -10,12 +10,12 @@ const FILMSTRIP_HEIGHT: f32 = 50.0;
 const HANDLE_WIDTH: f32 = 10.0;
 const HANDLE_HIT_HALF: f32 = 8.0;
 
-const TRACK_BG: Color32 = Color32::from_rgb(0x08, 0x09, 0x0B);
-const TILE_PLACEHOLDER: Color32 = Color32::from_rgb(0x11, 0x13, 0x18);
-const DIM_OVERLAY: Color32 = Color32::from_rgba_premultiplied(6, 7, 8, 185);
-const PLAYHEAD_COLOR: Color32 = Color32::from_rgb(0xF0, 0xF6, 0xFC);
-const HANDLE_HOVER_COLOR: Color32 = Color32::from_rgb(0x79, 0xBA, 0xFF);
-const HANDLE_NOTCH_COLOR: Color32 = Color32::from_rgb(0x0E, 0x0F, 0x12);
+const TRACK_BG: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xF0);
+const TILE_PLACEHOLDER: Color32 = Color32::from_rgb(0xDF, 0xE3, 0xEA);
+const DIM_OVERLAY: Color32 = Color32::from_rgba_premultiplied(246, 247, 248, 175);
+const PLAYHEAD_COLOR: Color32 = Color32::from_rgb(0xCF, 0x22, 0x2E);
+const HANDLE_HOVER_COLOR: Color32 = Color32::from_rgb(0x05, 0x50, 0xAE);
+const HANDLE_NOTCH_COLOR: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimelineDrag {
@@ -196,7 +196,7 @@ pub fn render_timeline(
     let painter = ui.painter();
 
     // 1. Track background.
-    painter.rect_filled(track_rect, Rounding::same(2.0), TRACK_BG);
+    painter.rect_filled(track_rect, Rounding::ZERO, TRACK_BG);
 
     // 2. Filmstrip tiles.
     let tile_count = thumbs.len().max(1);
@@ -234,7 +234,7 @@ pub fn render_timeline(
     }
 
     // 4. Subtle outer border around track.
-    painter.rect_stroke(track_rect, Rounding::same(2.0), Stroke::new(1.0_f32, BORDER));
+    painter.rect_stroke(track_rect, Rounding::ZERO, Stroke::new(1.0_f32, BORDER));
 
     // 5. Crisp #58A6FF selection border & draggable Start / End trim handles.
     if total_dur > 0.05 {
@@ -303,7 +303,7 @@ fn draw_trim_handle(painter: &egui::Painter, center_x: f32, track_rect: Rect, ac
         Pos2::new(center_x + half_w, track_rect.bottom()),
     );
     let fill = if active { HANDLE_HOVER_COLOR } else { ACCENT };
-    painter.rect_filled(rect, Rounding::same(2.0), fill);
+    painter.rect_filled(rect, Rounding::ZERO, fill);
 
     // Subtle center grip notch (two vertical hairline dashes).
     let cy = rect.center().y;

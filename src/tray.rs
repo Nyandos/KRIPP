@@ -540,8 +540,15 @@ unsafe extern "system" fn tray_wnd_proc(
 
     let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayState;
     if let Some(state) = state_ptr.as_ref() {
-        // Global hotkey trigger
-        if msg == WM_HOTKEY && wparam.0 as i32 == SAVE_CLIP_HOTKEY_ID {
+        // Global hotkey trigger (supports both single-key and dual-key chord hotkeys)
+        if msg == WM_HOTKEY
+            && state
+                .hotkey_slot
+                .borrow()
+                .registered
+                .as_ref()
+                .is_some_and(|reg| reg.matches_wm_hotkey(wparam.0 as i32))
+        {
             let _ = state.cmd_tx.try_send(AppCommand::SaveClip);
             return LRESULT(0);
         }
@@ -633,6 +640,7 @@ mod tests {
         let shared_hk = Arc::new(Mutex::new(HotkeyConfig {
             modifiers: vec!["Ctrl".into(), "Alt".into(), "Shift".into()],
             key: "F23".into(),
+            secondary_key: None,
         }));
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<AppCommand>(16);
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<isize>(1);
@@ -676,6 +684,7 @@ mod tests {
         *shared_hk.lock() = HotkeyConfig {
             modifiers: vec!["Ctrl".into(), "Alt".into(), "Shift".into()],
             key: "F24".into(),
+            secondary_key: None,
         };
         unsafe {
             PostMessageW(hwnd, WM_KRIPP_UPDATE_HOTKEY, WPARAM(0), LPARAM(0)).unwrap();

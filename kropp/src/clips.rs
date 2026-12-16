@@ -29,11 +29,6 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-/// Target size for Discord (< 10 MB limit, pushing close to budget with automatic VBR overshoot retry).
-pub const DISCORD_TARGET_BYTES: u64 = (9.45 * 1024.0 * 1024.0) as u64;
-pub const DISCORD_LIMIT_BYTES: u64 = 10 * 1024 * 1024;
-const DISCORD_RETRY_THRESHOLD_BYTES: u64 = (9.95 * 1024.0 * 1024.0) as u64;
-const CONTAINER_OVERHEAD_FACTOR: f64 = 1.03;
 const HNS_PER_SEC: f64 = 10_000_000.0;
 
 #[derive(Debug, Clone)]
@@ -63,16 +58,6 @@ pub struct PreviewFrame {
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscordEncodePlan {
-    pub width: u32,
-    pub height: u32,
-    pub target_fps: u32,
-    pub video_bitrate_bps: u32,
-    pub audio_bitrate_bps: u32,
-    pub projected_size_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -136,77 +121,6 @@ fn unpack_u32_pair(packed: u64) -> (u32, u32) {
 
 fn make_even(v: u32) -> u32 {
     (v & !1).max(16)
-}
-
-fn scale_to_fit(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-    let sw = src_w.max(16);
-    let sh = src_h.max(16);
-    if sw <= max_w && sh <= max_h {
-        return (make_even(sw), make_even(sh));
-    }
-    let scale = (max_w as f64 / sw as f64).min(max_h as f64 / sh as f64);
-    let nw = make_even((sw as f64 * scale).round() as u32);
-    let nh = make_even((sh as f64 * scale).round() as u32);
-    (nw, nh)
-}
-
-/// Computes target resolution, frame rate, and H.264/AAC bitrates to keep an exported clip
-/// safely under Discord's 10 MB upload limit (targeting 9.45 MB) while maximizing bits-per-pixel.
-pub fn compute_discord_plan(
-    src_w: u32,
-    src_h: u32,
-    src_fps: u32,
-    duration_secs: f64,
-    has_audio: bool,
-) -> DiscordEncodePlan {
-    let dur = duration_secs.max(0.5);
-    let target_bytes = DISCORD_TARGET_BYTES as f64;
-    let usable_bits = (target_bytes / CONTAINER_OVERHEAD_FACTOR) * 8.0;
-
-    let audio_bitrate_bps: u32 = if !has_audio {
-        0
-    } else if dur <= 25.0 {
-        128_000
-    } else {
-        96_000
-    };
-
-    let total_bps = usable_bits / dur;
-    let raw_video_bps = (total_bps - audio_bitrate_bps as f64).max(200_000.0);
-    let video_bitrate_bps = (raw_video_bps as u32).clamp(200_000, 14_000_000);
-
-    let clamped_src_fps = src_fps.clamp(1, 60);
-    let ((width, height), target_fps) = if video_bitrate_bps >= 4_500_000 {
-        (scale_to_fit(src_w, src_h, 1920, 1080), clamped_src_fps)
-    } else if video_bitrate_bps >= 2_600_000 {
-        (
-            scale_to_fit(src_w, src_h, 1920, 1080),
-            clamped_src_fps.min(30),
-        )
-    } else if video_bitrate_bps >= 1_100_000 {
-        (
-            scale_to_fit(src_w, src_h, 1280, 720),
-            clamped_src_fps.min(30),
-        )
-    } else {
-        (
-            scale_to_fit(src_w, src_h, 960, 540),
-            clamped_src_fps.min(30),
-        )
-    };
-
-    let projected_bytes = (((video_bitrate_bps as f64 + audio_bitrate_bps as f64) * dur) / 8.0
-        * CONTAINER_OVERHEAD_FACTOR)
-        .round() as u64;
-
-    DiscordEncodePlan {
-        width,
-        height,
-        target_fps,
-        video_bitrate_bps,
-        audio_bitrate_bps,
-        projected_size_bytes: projected_bytes,
-    }
 }
 
 /// Scans `dir` for `.mp4` clips sorted newest-first, probing each clip's duration via MF.
@@ -639,59 +553,6 @@ pub fn trim_clip(
         audio_bps,
         progress_cb,
     )
-}
-
-/// Trims & compresses `input` `[start_secs..end_secs]` to stay safely under Discord's 10 MB limit.
-/// Automatically retries once at 85% video bitrate if Peak-Constrained VBR overshoots 9.95 MB.
-pub fn compress_for_discord(
-    input: &Path,
-    output: &Path,
-    start_secs: f64,
-    end_secs: f64,
-    mut progress_cb: impl FnMut(f32),
-) -> Result<ExportResult, String> {
-    let meta = probe_clip(input)?;
-    let (start, end) = clamp_trim_range(start_secs, end_secs, meta.duration_secs)?;
-    let dur = (end - start).max(0.5);
-    let src_fps = (meta.fps_num as f64 / meta.fps_den.max(1) as f64)
-        .round()
-        .max(1.0) as u32;
-    let plan = compute_discord_plan(meta.width, meta.height, src_fps, dur, meta.has_audio);
-
-    let res = transcode_clip(
-        input,
-        output,
-        &meta,
-        start,
-        end,
-        plan.width,
-        plan.height,
-        plan.target_fps,
-        1,
-        plan.video_bitrate_bps,
-        plan.audio_bitrate_bps,
-        &mut progress_cb,
-    )?;
-
-    if res.size_bytes > DISCORD_RETRY_THRESHOLD_BYTES {
-        let retry_bps = ((plan.video_bitrate_bps as f64 * 0.85) as u32).max(200_000);
-        return transcode_clip(
-            input,
-            output,
-            &meta,
-            start,
-            end,
-            plan.width,
-            plan.height,
-            plan.target_fps,
-            1,
-            retry_bps,
-            plan.audio_bitrate_bps,
-            &mut progress_cb,
-        );
-    }
-
-    Ok(res)
 }
 
 fn clamp_trim_range(start: f64, end: f64, total: f64) -> Result<(f64, f64), String> {
@@ -1208,43 +1069,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discord_plan_stays_under_10mb_across_durations() {
-        // 5s: high bitrate (>= 4.5 Mbps) -> 1920x1080 @ 60fps
-        let p5 = compute_discord_plan(1920, 1080, 60, 5.0, true);
-        assert!(p5.projected_size_bytes < DISCORD_LIMIT_BYTES);
-        assert_eq!((p5.width, p5.height, p5.target_fps), (1920, 1080, 60));
-        assert_eq!(p5.audio_bitrate_bps, 128_000);
-
-        // 20s: medium bitrate (2.6–4.5 Mbps) -> 1920x1080 @ 30fps
-        let p20 = compute_discord_plan(1920, 1080, 60, 20.0, true);
-        assert!(p20.projected_size_bytes < DISCORD_LIMIT_BYTES);
-        assert_eq!((p20.width, p20.height, p20.target_fps), (1920, 1080, 30));
-        assert_eq!(p20.audio_bitrate_bps, 128_000);
-
-        // 30s: ~2.47 Mbps (1.1–2.6 Mbps) -> 1280x720 @ 30fps (high BPP, sharp text & clean chroma)
-        let p30 = compute_discord_plan(1920, 1080, 60, 30.0, true);
-        assert!(p30.projected_size_bytes < DISCORD_LIMIT_BYTES);
-        assert_eq!((p30.width, p30.height, p30.target_fps), (1280, 720, 30));
-        assert_eq!(p30.audio_bitrate_bps, 96_000);
-
-        // 75s: < 1.1 Mbps -> 960x540 @ 30fps
-        let p75 = compute_discord_plan(1920, 1080, 60, 75.0, true);
-        assert!(p75.projected_size_bytes < DISCORD_LIMIT_BYTES);
-        assert_eq!((p75.width, p75.height, p75.target_fps), (960, 540, 30));
-        assert_eq!(p75.audio_bitrate_bps, 96_000);
-
-        for plan in [&p5, &p20, &p30, &p75] {
-            assert_eq!(plan.width % 2, 0);
-            assert_eq!(plan.height % 2, 0);
-        }
-
-        // Silent clip (no audio) gets 0 audio bitrate
-        let silent = compute_discord_plan(1920, 1080, 60, 30.0, false);
-        assert_eq!(silent.audio_bitrate_bps, 0);
-        assert!(silent.projected_size_bytes < DISCORD_LIMIT_BYTES);
-    }
-
-    #[test]
     fn sanitize_and_derive_edit_output_path() {
         assert_eq!(sanitize_filename_stem("genji_5k"), "genji_5k");
         assert_eq!(sanitize_filename_stem("genji_5k.MP4"), "genji_5k");
@@ -1259,10 +1083,10 @@ mod tests {
 
         let input = Path::new(r"D:\Clips\kripp_20261210_013122.mp4");
 
-        // Unchanged stem -> appends default suffix (_trim / _discord)
+        // Unchanged stem -> appends default suffix (_trim)
         assert_eq!(
-            derive_edit_output_path(input, &edit_dir, "kripp_20261210_013122", "_discord"),
-            edit_dir.join("kripp_20261210_013122_discord.mp4")
+            derive_edit_output_path(input, &edit_dir, "kripp_20261210_013122", "_trim"),
+            edit_dir.join("kripp_20261210_013122_trim.mp4")
         );
         assert_eq!(
             derive_edit_output_path(input, &edit_dir, "", "_trim"),
@@ -1270,34 +1094,31 @@ mod tests {
         );
 
         // Custom name -> uses custom name directly
-        let custom1 = derive_edit_output_path(input, &edit_dir, "genji_5k.mp4", "_discord");
+        let custom1 = derive_edit_output_path(input, &edit_dir, "genji_5k.mp4", "_trim");
         assert_eq!(custom1, edit_dir.join("genji_5k.mp4"));
 
         // Collision avoidance -> _2, _3
         fs::write(&custom1, b"x").unwrap();
-        let custom2 = derive_edit_output_path(input, &edit_dir, "genji_5k", "_discord");
+        let custom2 = derive_edit_output_path(input, &edit_dir, "genji_5k", "_trim");
         assert_eq!(custom2, edit_dir.join("genji_5k_2.mp4"));
         fs::write(&custom2, b"x").unwrap();
-        let custom3 = derive_edit_output_path(input, &edit_dir, "genji_5k", "_discord");
+        let custom3 = derive_edit_output_path(input, &edit_dir, "genji_5k", "_trim");
         assert_eq!(custom3, edit_dir.join("genji_5k_3.mp4"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
-    fn e2e_mf_probe_preview_trim_and_discord_on_sample_clip() {
-        let sample = Path::new(r"D:\Clips\kripp_20261210_013122.mp4");
+    fn e2e_mf_probe_preview_and_trim_on_sample_clip() {
+        let sample = Path::new(r"D:\Clips\kripp_20261217_012151.mp4");
         if !sample.exists() {
-            // Guarded so CI/other machines without D:\Clips still pass.
             return;
         }
 
-        // 1. Probe
         let meta = probe_clip(sample).expect("probe_clip should succeed on real clip");
         assert!(meta.duration_secs > 5.0, "duration={}", meta.duration_secs);
         assert!(meta.width >= 320 && meta.height >= 240);
 
-        // 2. Decode preview frame
         let frame = decode_preview_frame(sample, 2.0, 384, 216)
             .expect("decode_preview_frame should succeed");
         assert!(frame.width > 0 && frame.width <= 384);
@@ -1308,7 +1129,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
 
-        // 3. Trim 3s segment
         let trim_out = tmp_dir.join("sample_trim.mp4");
         let trim_res = trim_clip(sample, &trim_out, 1.0, 4.0, |_| {})
             .expect("trim_clip should succeed");
@@ -1319,77 +1139,6 @@ mod tests {
             (trim_meta.duration_secs - 3.0).abs() < 1.0,
             "trimmed duration={}s",
             trim_meta.duration_secs
-        );
-
-        // 4. Discord (<10 MB) on full clip (or up to 30s)
-        let discord_out = tmp_dir.join("sample_discord.mp4");
-        let end = meta.duration_secs.min(30.0);
-        let discord_res = compress_for_discord(sample, &discord_out, 0.0, end, |_| {})
-            .expect("compress_for_discord should succeed");
-        assert!(discord_res.output_path.exists());
-        assert!(discord_res.size_bytes > 50_000, "discord output too small");
-        assert!(
-            discord_res.size_bytes < DISCORD_LIMIT_BYTES,
-            "Discord output {} bytes exceeded 10 MB limit!",
-            discord_res.size_bytes
-        );
-        let discord_meta =
-            probe_clip(&discord_out).expect("Discord MP4 should be valid & probeable");
-        assert!(discord_meta.duration_secs > 1.0);
-        assert!(discord_meta.width > 0 && discord_meta.height > 0);
-
-        // 5. Decode a frame from the Discord-compressed output and verify non-blank & valid
-        let discord_frame = decode_preview_frame(&discord_out, 2.0, 384, 216)
-            .expect("decode_preview_frame on Discord output should succeed");
-        assert!(discord_frame.width > 0 && discord_frame.width <= 384);
-        assert!(discord_frame.height > 0 && discord_frame.height <= 216);
-        assert_eq!(
-            discord_frame.rgba.len(),
-            discord_frame.width * discord_frame.height * 4
-        );
-        let first_rgb = &discord_frame.rgba[0..3];
-        let has_variance = discord_frame
-            .rgba
-            .chunks_exact(4)
-            .any(|px| px[0] != first_rgb[0] || px[1] != first_rgb[1] || px[2] != first_rgb[2]);
-        assert!(has_variance, "Discord decoded frame appears blank/uniform");
-
-        // Verify no severe color shift between source and Discord-compressed frame at t=2.0s.
-        let mean_rgb = |rgba: &[u8]| -> (f64, f64, f64) {
-            let n = (rgba.len() / 4).max(1) as f64;
-            let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
-            for px in rgba.chunks_exact(4) {
-                r += px[0] as u64;
-                g += px[1] as u64;
-                b += px[2] as u64;
-            }
-            (r as f64 / n, g as f64 / n, b as f64 / n)
-        };
-        let orig_rgb = mean_rgb(&frame.rgba);
-        let disc_rgb = mean_rgb(&discord_frame.rgba);
-        let max_channel_drift = (orig_rgb.0 - disc_rgb.0)
-            .abs()
-            .max((orig_rgb.1 - disc_rgb.1).abs())
-            .max((orig_rgb.2 - disc_rgb.2).abs());
-        assert!(
-            max_channel_drift < 15.0,
-            "Severe RGB color shift detected! orig={orig_rgb:?}, discord={disc_rgb:?} (drift={max_channel_drift:.1})"
-        );
-
-        println!(
-            "[E2E] orig={}x{} {:.1}s | trim={:.2} MB ({:.1}s) | discord={:.2} MB ({:.1}s, {}x{} @ {}/{}fps) | rgb_drift={:.1}",
-            meta.width,
-            meta.height,
-            meta.duration_secs,
-            trim_res.size_bytes as f64 / (1024.0 * 1024.0),
-            trim_meta.duration_secs,
-            discord_res.size_bytes as f64 / (1024.0 * 1024.0),
-            discord_meta.duration_secs,
-            discord_meta.width,
-            discord_meta.height,
-            discord_meta.fps_num,
-            discord_meta.fps_den,
-            max_channel_drift,
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);

@@ -184,6 +184,9 @@ pub struct HotkeyConfig {
     pub modifiers: Vec<String>,
     /// Primary key name (e.g. "T", "F9", "F10", "S").
     pub key: String,
+    /// Optional secondary key for simultaneous chord combos (e.g. "L" for "Alt+T+L").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_key: Option<String>,
 }
 
 impl Default for HotkeyConfig {
@@ -191,21 +194,32 @@ impl Default for HotkeyConfig {
         Self {
             modifiers: vec!["Alt".to_string()],
             key: "T".to_string(),
+            secondary_key: None,
         }
     }
 }
 
 impl HotkeyConfig {
-    /// Human-readable representation such as `"Alt+T"`.
-    pub fn display_string(&self) -> String {
-        if self.modifiers.is_empty() {
-            self.key.clone()
-        } else {
-            format!("{}+{}", self.modifiers.join("+"), self.key)
-        }
+    /// Normalized optional secondary key (None if empty/whitespace).
+    pub fn normalized_secondary_key(&self) -> Option<String> {
+        self.secondary_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase())
     }
 
-    /// Validate modifier names and key name against the exact set supported by KRIPP's
+    /// Human-readable representation such as `"Alt+T"` or `"Alt+T+L"`.
+    pub fn display_string(&self) -> String {
+        let mut parts: Vec<String> = self.modifiers.clone();
+        parts.push(self.key.clone());
+        if let Some(k2) = self.normalized_secondary_key() {
+            parts.push(k2);
+        }
+        parts.join("+")
+    }
+
+    /// Validate modifier names and key names against the exact set supported by KRIPP's
     /// Win32 `RegisterHotKey` parser.
     pub fn validate(&self) -> Result<()> {
         for raw in &self.modifiers {
@@ -215,7 +229,15 @@ impl HotkeyConfig {
                 other => return Err(anyhow!("unsupported hotkey modifier: '{}'", other)),
             }
         }
-        validate_key_name(&self.key)
+        validate_key_name(&self.key)?;
+        if let Some(k2) = self.normalized_secondary_key() {
+            validate_key_name(&k2)?;
+            anyhow::ensure!(
+                k2 != self.key.trim().to_ascii_uppercase(),
+                "secondary key must differ from primary key"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -294,7 +316,14 @@ impl Default for NotifyConfig {
 impl Config {
     /// Parse a `Config` from a TOML string and validate it.
     pub fn parse_toml(s: &str) -> Result<Self> {
-        let cfg: Config = toml::from_str(s).context("failed to parse kripp.toml")?;
+        let mut cfg: Config = toml::from_str(s).context("failed to parse kripp.toml")?;
+        // Cap FPS at 60 and enforce fixed desktop audio defaults
+        if cfg.video.fps > 60 {
+            cfg.video.fps = 60;
+        }
+        cfg.audio.enabled = true;
+        cfg.audio.bitrate_bps = 192_000;
+        cfg.audio.sample_rate = 48_000;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -385,8 +414,8 @@ impl Config {
             "video.height must be even and between 16 and 4320"
         );
         anyhow::ensure!(
-            self.video.fps >= 1 && self.video.fps <= 240,
-            "video.fps must be between 1 and 240"
+            self.video.fps >= 1 && self.video.fps <= 60,
+            "video.fps must be between 1 and 60"
         );
         anyhow::ensure!(
             self.video.bitrate_bps >= 100_000,
@@ -411,8 +440,8 @@ impl Config {
             "audio.mic_volume must be between 0.0 and 2.0"
         );
         anyhow::ensure!(
-            self.buffer.duration_secs >= 1 && self.buffer.duration_secs <= 300,
-            "buffer.duration_secs must be between 1 and 300"
+            self.buffer.duration_secs >= 15 && self.buffer.duration_secs <= 300,
+            "buffer.duration_secs must be between 15 and 300"
         );
         anyhow::ensure!(
             !self.output.dir.as_os_str().is_empty(),
@@ -516,6 +545,7 @@ dir = "C:\\Temp\\Clips"
         assert!(HotkeyConfig {
             modifiers: vec!["Ctrl".into(), "Shift".into()],
             key: "F10".into(),
+            secondary_key: Some("L".into()),
         }
         .validate()
         .is_ok());
@@ -523,6 +553,7 @@ dir = "C:\\Temp\\Clips"
         assert!(HotkeyConfig {
             modifiers: vec!["Hyper".into()],
             key: "T".into(),
+            secondary_key: None,
         }
         .validate()
         .is_err());
@@ -530,6 +561,7 @@ dir = "C:\\Temp\\Clips"
         assert!(HotkeyConfig {
             modifiers: vec!["Alt".into()],
             key: "NotAKey".into(),
+            secondary_key: None,
         }
         .validate()
         .is_err());

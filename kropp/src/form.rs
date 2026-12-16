@@ -1,4 +1,4 @@
-use kripp_shared::config::{validate_key_name, Config, HotkeyConfig};
+use kripp_shared::config::{Config, HotkeyConfig};
 use std::path::PathBuf;
 
 pub const RESOLUTION_PRESETS: &[(u32, u32, &str)] = &[
@@ -7,10 +7,11 @@ pub const RESOLUTION_PRESETS: &[(u32, u32, &str)] = &[
     (2560, 1440, "1440p"),
 ];
 
-pub const FPS_PRESETS: &[u32] = &[30, 60, 120];
-pub const DURATION_PRESETS: &[u32] = &[15, 30, 60];
-pub const AUDIO_BITRATE_PRESETS_KBPS: &[u32] = &[128, 192, 256];
-pub const AUDIO_SAMPLE_RATES: &[u32] = &[48_000, 44_100];
+pub const FPS_PRESETS: &[u32] = &[30, 60];
+pub const DURATION_PRESETS: &[u32] = &[30, 60, 120];
+pub const MAX_FPS: u32 = 60;
+pub const MIN_DURATION_SECS: u32 = 15;
+pub const MAX_DURATION_SECS: u32 = 300;
 
 /// Editable form state mirroring `kripp_shared::config::Config`.
 ///
@@ -39,11 +40,9 @@ pub struct ConfigForm {
     pub mod_shift: bool,
     pub mod_win: bool,
     pub hotkey_key: String,
+    pub hotkey_secondary_key: String,
 
     // Audio & Notify
-    pub audio_enabled: bool,
-    pub audio_bitrate_kbps: u32,
-    pub audio_sample_rate: u32,
     pub mic_enabled: bool,
     pub mic_device_id: Option<String>,
     pub mic_volume: f32,
@@ -69,9 +68,7 @@ impl ConfigForm {
             mod_shift: false,
             mod_win: false,
             hotkey_key: String::new(),
-            audio_enabled: true,
-            audio_bitrate_kbps: 192,
-            audio_sample_rate: 48_000,
+            hotkey_secondary_key: String::new(),
             mic_enabled: false,
             mic_device_id: None,
             mic_volume: 1.0,
@@ -85,12 +82,16 @@ impl ConfigForm {
     fn populate_fields_from(&mut self, cfg: &Config) {
         self.width = cfg.video.width.to_string();
         self.height = cfg.video.height.to_string();
-        self.fps = cfg.video.fps.to_string();
+        self.fps = cfg.video.fps.min(MAX_FPS).to_string();
         self.bitrate_mbps = format_mbps(cfg.video.bitrate_bps);
         self.gop_secs = cfg.video.gop_secs.to_string();
         self.monitor_index = cfg.video.monitor_index.to_string();
 
-        self.duration_secs = cfg.buffer.duration_secs.to_string();
+        self.duration_secs = cfg
+            .buffer
+            .duration_secs
+            .clamp(MIN_DURATION_SECS, MAX_DURATION_SECS)
+            .to_string();
         self.output_dir = cfg.output.dir.to_string_lossy().into_owned();
         self.filename_prefix = cfg.output.filename_prefix.clone();
 
@@ -108,14 +109,8 @@ impl ConfigForm {
             }
         }
         self.hotkey_key = cfg.hotkey.key.clone();
+        self.hotkey_secondary_key = cfg.hotkey.normalized_secondary_key().unwrap_or_default();
 
-        self.audio_enabled = cfg.audio.enabled;
-        self.audio_bitrate_kbps = (cfg.audio.bitrate_bps / 1_000).clamp(64, 512);
-        self.audio_sample_rate = if cfg.audio.sample_rate == 44_100 {
-            44_100
-        } else {
-            48_000
-        };
         self.mic_enabled = cfg.audio.mic_enabled;
         self.mic_device_id = cfg
             .audio
@@ -154,7 +149,15 @@ impl ConfigForm {
     }
 
     pub fn set_fps(&mut self, fps: u32) {
-        self.fps = fps.to_string();
+        self.fps = fps.min(MAX_FPS).to_string();
+    }
+
+    pub fn clamp_fps_field(&mut self) {
+        if let Ok(v) = self.fps.trim().parse::<u32>() {
+            if v > MAX_FPS {
+                self.fps = MAX_FPS.to_string();
+            }
+        }
     }
 
     pub fn current_fps(&self) -> Option<u32> {
@@ -183,16 +186,25 @@ impl ConfigForm {
         if self.mod_win {
             modifiers.push("Win".to_string());
         }
+        let secondary_key = {
+            let trimmed = self.hotkey_secondary_key.trim().to_ascii_uppercase();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        };
         HotkeyConfig {
             modifiers,
             key: self.hotkey_key.trim().to_ascii_uppercase(),
+            secondary_key,
         }
     }
 
-    /// Live preview string for the hotkey editor (e.g. `"Alt+T"`), or validation error.
+    /// Live preview string for the hotkey editor (e.g. `"Alt+T"` or `"Alt+T+L"`), or validation error.
     pub fn hotkey_preview(&self) -> Result<String, String> {
         let hk = self.build_hotkey();
-        validate_key_name(&hk.key).map_err(|e| e.to_string())?;
+        hk.validate().map_err(|e| e.to_string())?;
         Ok(hk.display_string())
     }
 
@@ -200,25 +212,15 @@ impl ConfigForm {
     pub fn to_config(&self) -> Result<Config, String> {
         let width = parse_u32_field(&self.width, "Video width")?;
         let height = parse_u32_field(&self.height, "Video height")?;
-        let fps = parse_u32_field(&self.fps, "FPS")?;
+        let raw_fps = parse_u32_field(&self.fps, "FPS")?;
+        let fps = raw_fps.min(MAX_FPS);
         let bitrate_bps = parse_mbps_to_bps(&self.bitrate_mbps)?;
-        let gop_secs = parse_u32_field(&self.gop_secs, "GOP interval")?;
         let monitor_index = parse_u32_field(&self.monitor_index, "Monitor index")?;
         let duration_secs = parse_u32_field(&self.duration_secs, "Replay duration")?;
 
         let output_dir_trimmed = self.output_dir.trim();
         if output_dir_trimmed.is_empty() {
             return Err("Output directory cannot be empty".to_string());
-        }
-
-        let prefix_trimmed = self.filename_prefix.trim();
-        if prefix_trimmed.is_empty() {
-            return Err("Filename prefix cannot be empty".to_string());
-        }
-        if prefix_trimmed.chars().any(|c| {
-            matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
-        }) {
-            return Err("Filename prefix contains invalid path characters".to_string());
         }
 
         let hotkey = self.build_hotkey();
@@ -229,18 +231,21 @@ impl ConfigForm {
         cfg.video.height = height;
         cfg.video.fps = fps;
         cfg.video.bitrate_bps = bitrate_bps;
-        cfg.video.gop_secs = gop_secs;
+        cfg.video.gop_secs = 1;
         cfg.video.monitor_index = monitor_index;
 
         cfg.buffer.duration_secs = duration_secs;
         cfg.output.dir = PathBuf::from(output_dir_trimmed);
-        cfg.output.filename_prefix = prefix_trimmed.to_string();
+        if cfg.output.filename_prefix.trim().is_empty() {
+            cfg.output.filename_prefix = "kripp".to_string();
+        }
 
         cfg.hotkey = hotkey;
 
-        cfg.audio.enabled = self.audio_enabled;
-        cfg.audio.bitrate_bps = self.audio_bitrate_kbps.saturating_mul(1_000);
-        cfg.audio.sample_rate = self.audio_sample_rate;
+        // Audio is always enabled at 192 kbps / 48 kHz
+        cfg.audio.enabled = true;
+        cfg.audio.bitrate_bps = 192_000;
+        cfg.audio.sample_rate = 48_000;
         cfg.audio.mic_enabled = self.mic_enabled;
         cfg.audio.mic_device_id = self
             .mic_device_id
@@ -284,7 +289,7 @@ fn configs_equivalent(a: &Config, b: &Config) -> bool {
         && (a.notify.chime_volume - b.notify.chime_volume).abs() < 0.005
 }
 
-fn normalize_hotkey(hk: &HotkeyConfig) -> (bool, bool, bool, bool, String) {
+fn normalize_hotkey(hk: &HotkeyConfig) -> (bool, bool, bool, bool, String, Option<String>) {
     let mut alt = false;
     let mut ctrl = false;
     let mut shift = false;
@@ -298,7 +303,14 @@ fn normalize_hotkey(hk: &HotkeyConfig) -> (bool, bool, bool, bool, String) {
             _ => {}
         }
     }
-    (ctrl, alt, shift, win, hk.key.trim().to_ascii_uppercase())
+    (
+        ctrl,
+        alt,
+        shift,
+        win,
+        hk.key.trim().to_ascii_uppercase(),
+        hk.normalized_secondary_key(),
+    )
 }
 
 fn parse_u32_field(raw: &str, label: &str) -> Result<u32, String> {
@@ -397,17 +409,17 @@ mod tests {
 
         form.set_resolution(2560, 1440);
         form.set_fps(120);
-        form.set_duration(15);
+        form.set_duration(120);
         assert_eq!(form.current_resolution(), Some((2560, 1440)));
-        assert_eq!(form.current_fps(), Some(120));
-        assert_eq!(form.current_duration(), Some(15));
+        assert_eq!(form.current_fps(), Some(60)); // capped at 60
+        assert_eq!(form.current_duration(), Some(120));
         assert!(form.is_dirty());
 
         let built = form.to_config().unwrap();
         assert_eq!(built.video.width, 2560);
         assert_eq!(built.video.height, 1440);
-        assert_eq!(built.video.fps, 120);
-        assert_eq!(built.buffer.duration_secs, 15);
+        assert_eq!(built.video.fps, 60);
+        assert_eq!(built.buffer.duration_secs, 120);
 
         form.mark_saved(&built);
         assert!(!form.is_dirty());
@@ -440,6 +452,7 @@ mod tests {
         cfg.hotkey = HotkeyConfig {
             modifiers: vec!["Control".into(), "Windows".into()],
             key: "f10".into(),
+            secondary_key: Some("l".into()),
         };
         let mut form = ConfigForm::from_config(&cfg);
         assert!(form.mod_ctrl);
@@ -447,7 +460,7 @@ mod tests {
         assert!(!form.mod_alt);
         assert!(!form.mod_shift);
         assert!(!form.is_dirty());
-        assert_eq!(form.hotkey_preview().unwrap(), "Ctrl+Win+F10");
+        assert_eq!(form.hotkey_preview().unwrap(), "Ctrl+Win+F10+L");
 
         form.hotkey_key = "INVALID_KEY".into();
         assert!(form.hotkey_preview().is_err());
@@ -464,9 +477,11 @@ mod tests {
         f.width = "1921".into();
         assert!(f.to_config().is_err());
 
-        // Out-of-range FPS
+        // FPS > 60 clamps cleanly to 60; FPS = 0 rejected
         let mut f = ConfigForm::from_config(&cfg);
         f.fps = "300".into();
+        assert_eq!(f.to_config().unwrap().video.fps, 60);
+        f.fps = "0".into();
         assert!(f.to_config().is_err());
 
         // Non-numeric duration
@@ -474,8 +489,10 @@ mod tests {
         f.duration_secs = "thirty".into();
         assert!(f.to_config().is_err());
 
-        // Duration > 300
+        // Duration < 15 or > 300 rejected
         let mut f = ConfigForm::from_config(&cfg);
+        f.duration_secs = "10".into();
+        assert!(f.to_config().is_err());
         f.duration_secs = "600".into();
         assert!(f.to_config().is_err());
 
@@ -483,26 +500,18 @@ mod tests {
         let mut f = ConfigForm::from_config(&cfg);
         f.output_dir = "   ".into();
         assert!(f.to_config().is_err());
-
-        // Invalid filename prefix characters
-        let mut f = ConfigForm::from_config(&cfg);
-        f.filename_prefix = "bad/prefix".into();
-        assert!(f.to_config().is_err());
     }
 
     #[test]
     fn audio_and_notify_mapping() {
         let mut form = ConfigForm::from_config(&Config::default());
-        form.audio_enabled = false;
-        form.audio_bitrate_kbps = 256;
-        form.audio_sample_rate = 44_100;
         form.chime_enabled = false;
         form.chime_volume = 0.72;
 
         let built = form.to_config().unwrap();
-        assert!(!built.audio.enabled);
-        assert_eq!(built.audio.bitrate_bps, 256_000);
-        assert_eq!(built.audio.sample_rate, 44_100);
+        assert!(built.audio.enabled);
+        assert_eq!(built.audio.bitrate_bps, 192_000);
+        assert_eq!(built.audio.sample_rate, 48_000);
         assert!(!built.notify.chime);
         assert!((built.notify.chime_volume - 0.72).abs() < 1e-5);
     }

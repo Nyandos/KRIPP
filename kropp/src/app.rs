@@ -1,13 +1,10 @@
-use crate::clips::{self, ClipEntry, ClipMetadata, ExportResult, DISCORD_LIMIT_BYTES};
-use crate::form::{
-    ConfigForm, AUDIO_BITRATE_PRESETS_KBPS, AUDIO_SAMPLE_RATES, DURATION_PRESETS, FPS_PRESETS,
-    RESOLUTION_PRESETS,
-};
+use crate::clips::{self, ClipEntry, ClipMetadata, ExportResult};
+use crate::form::{ConfigForm, DURATION_PRESETS, FPS_PRESETS, RESOLUTION_PRESETS};
 use crate::player::{ClipPlayer, PlayerEvent, FILMSTRIP_COUNT, PREVIEW_MAX_H, PREVIEW_MAX_W};
 use crate::theme::{
-    self, field_row, flat_button, muted_unit, preset_pill, section_card, text_input, ACCENT,
-    ACCENT_FILL, BG, BORDER, ERROR, RADIUS, STATUS_RUNNING, STATUS_STOPPED, SURFACE, SURFACE_HOVER,
-    TEXT_MUTED, TEXT_PRIMARY,
+    self, black_slider, field_row, flat_button, muted_unit, preset_pill, section_card, text_input,
+    ACCENT, ACCENT_FILL, BG, BORDER, ERROR, RADIUS, STATUS_RUNNING, STATUS_STOPPED, SURFACE,
+    SURFACE_HOVER, TEXT_MUTED, TEXT_PRIMARY,
 };
 use crate::timeline::{self, TimelineDrag, MIN_TRIM_GAP_SECS};
 use crate::win_dialog;
@@ -26,8 +23,8 @@ use std::time::{Duration, Instant};
 pub const SETTINGS_WINDOW_SIZE: [f32; 2] = [540.0, 620.0];
 const CLIPS_WINDOW_SIZE: [f32; 2] = [980.0, 700.0];
 const LEFT_PANE_WIDTH: f32 = 240.0;
-const VIDEO_CANVAS_BG: Color32 = Color32::from_rgb(0x08, 0x09, 0x0B);
-const OVERLAY_PILL_BG: Color32 = Color32::from_rgba_premultiplied(8, 9, 11, 200);
+const VIDEO_CANVAS_BG: Color32 = Color32::from_rgb(0x11, 0x13, 0x17);
+const OVERLAY_PILL_BG: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 232);
 
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const FAST_RECHECK_DELAY: Duration = Duration::from_millis(350);
@@ -42,12 +39,6 @@ enum ActiveTab {
 enum ClipFolderView {
     Clips,
     Edit,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExportKind {
-    Trim,
-    Discord,
 }
 
 #[derive(Debug, Clone)]
@@ -71,7 +62,6 @@ enum WorkerMsg {
         progress: f32,
     },
     ExportFinished {
-        kind: ExportKind,
         result: Result<ExportResult, String>,
     },
 }
@@ -89,6 +79,8 @@ struct ClipsState {
     trim_end: f64,
     playhead: f64,
     playing: bool,
+    preview_volume: f32,
+    preview_muted: bool,
     preview_tex: Option<egui::TextureHandle>,
     preview_loading: bool,
     preview_error: Option<String>,
@@ -96,7 +88,7 @@ struct ClipsState {
     timeline_drag: TimelineDrag,
     export_name: String,
     exporting: Option<(String, f32)>,
-    last_export: Option<(ExportKind, ExportResult)>,
+    last_export: Option<ExportResult>,
     feedback: Option<Feedback>,
 }
 
@@ -115,6 +107,8 @@ impl Default for ClipsState {
             trim_end: 0.0,
             playhead: 0.0,
             playing: false,
+            preview_volume: 0.8,
+            preview_muted: false,
             preview_tex: None,
             preview_loading: false,
             preview_error: None,
@@ -375,7 +369,7 @@ impl KroppApp {
             .update_loop_range(self.clips.trim_start, self.clips.trim_end);
     }
 
-    fn start_export(&mut self, kind: ExportKind, ctx: &egui::Context) {
+    fn start_export(&mut self, ctx: &egui::Context) {
         if self.clips.exporting.is_some() {
             return;
         }
@@ -387,17 +381,10 @@ impl KroppApp {
 
         let start = self.clips.trim_start;
         let end = self.clips.trim_end;
-        let suffix = match kind {
-            ExportKind::Trim => "_trim",
-            ExportKind::Discord => "_discord",
-        };
-        let label = match kind {
-            ExportKind::Trim => "Trimming clip...".to_string(),
-            ExportKind::Discord => "Compressing for Discord (<10 MB)...".to_string(),
-        };
+        let label = "Trimming clip...".to_string();
         let edit_dir = self.output_dir_path().join("Edit");
         let output =
-            clips::derive_edit_output_path(&input, &edit_dir, &self.clips.export_name, suffix);
+            clips::derive_edit_output_path(&input, &edit_dir, &self.clips.export_name, "_trim");
 
         self.clips.exporting = Some((label.clone(), 0.0));
         self.clips.last_export = None;
@@ -417,13 +404,8 @@ impl KroppApp {
                 repaint_prog.request_repaint();
             };
 
-            let result = match kind {
-                ExportKind::Trim => clips::trim_clip(&input, &output, start, end, &mut on_progress),
-                ExportKind::Discord => {
-                    clips::compress_for_discord(&input, &output, start, end, &mut on_progress)
-                }
-            };
-            let _ = tx.send(WorkerMsg::ExportFinished { kind, result });
+            let result = clips::trim_clip(&input, &output, start, end, &mut on_progress);
+            let _ = tx.send(WorkerMsg::ExportFinished { result });
             repaint.request_repaint();
         });
     }
@@ -560,11 +542,11 @@ impl KroppApp {
                 WorkerMsg::ExportProgress { label, progress } => {
                     self.clips.exporting = Some((label, progress));
                 }
-                WorkerMsg::ExportFinished { kind, result } => {
+                WorkerMsg::ExportFinished { result } => {
                     self.clips.exporting = None;
                     match result {
                         Ok(export) => {
-                            self.clips.last_export = Some((kind, export));
+                            self.clips.last_export = Some(export);
                             if self.clips.folder_view == ClipFolderView::Edit {
                                 self.start_clip_scan(ctx);
                             }
@@ -802,14 +784,11 @@ impl KroppApp {
                         },
                     );
 
-                    if flat_button(ui, "Trim", false, can_export).clicked() {
-                        self.start_export(ExportKind::Trim, ctx);
-                    }
-                    if flat_button(ui, "Discord (<10MB)", true, can_export).clicked() {
-                        self.start_export(ExportKind::Discord, ctx);
+                    if flat_button(ui, "Trim", true, can_export).clicked() {
+                        self.start_export(ctx);
                     }
                     if flat_button(ui, "Copy File", false, can_copy_selected)
-                        .on_hover_text("Copy selected clip to clipboard (Ctrl+V in Discord)")
+                        .on_hover_text("Copy selected clip to clipboard")
                         .clicked()
                     {
                         if let Some(sel) = self.clips.selected_path.clone() {
@@ -817,7 +796,7 @@ impl KroppApp {
                                 Ok(()) => {
                                     self.clips.last_export = None;
                                     self.clips.feedback = Some(Feedback::Success(
-                                        "Copied to clipboard — Ctrl+V in Discord".to_string(),
+                                        "Copied file to clipboard".to_string(),
                                     ));
                                 }
                                 Err(err) => {
@@ -855,15 +834,15 @@ impl KroppApp {
                                 )
                                 .truncate(),
                             );
-                        } else if let Some((kind, export)) = self.clips.last_export.clone() {
+                        } else if let Some(export) = self.clips.last_export.clone() {
                             if flat_button(ui, "Copy File", true, true)
-                                .on_hover_text("Copy exported file to clipboard (Ctrl+V in Discord)")
+                                .on_hover_text("Copy exported file to clipboard")
                                 .clicked()
                             {
                                 match win_dialog::copy_file_to_clipboard(&export.output_path) {
                                     Ok(()) => {
                                         self.clips.feedback = Some(Feedback::Success(
-                                            "Copied to clipboard — Ctrl+V in Discord".to_string(),
+                                            "Copied file to clipboard".to_string(),
                                         ));
                                     }
                                     Err(err) => {
@@ -884,18 +863,11 @@ impl KroppApp {
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("output.mp4");
                             let size_str = clips::format_mb(export.size_bytes);
-                            let ok_color = if kind == ExportKind::Discord
-                                && export.size_bytes >= DISCORD_LIMIT_BYTES
-                            {
-                                ERROR
-                            } else {
-                                STATUS_RUNNING
-                            };
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!("{name} ({size_str})"))
                                         .size(11.0)
-                                        .color(ok_color),
+                                        .color(STATUS_RUNNING),
                                 )
                                 .truncate(),
                             );
@@ -911,7 +883,7 @@ impl KroppApp {
                             );
                         } else {
                             ui.label(
-                                RichText::new("Select a clip to trim or compress")
+                                RichText::new("Select a clip to trim")
                                     .size(11.0)
                                     .color(TEXT_MUTED),
                             );
@@ -956,8 +928,12 @@ impl KroppApp {
                     }
                 }
                 ui.add_space(4.0);
-                if text_input(ui, &mut self.form.fps, 44.0).changed() {
+                let fps_resp = text_input(ui, &mut self.form.fps, 44.0);
+                if fps_resp.changed() {
                     self.feedback = None;
+                }
+                if fps_resp.lost_focus() {
+                    self.form.clamp_fps_field();
                 }
                 muted_unit(ui, "fps");
             });
@@ -967,13 +943,6 @@ impl KroppApp {
                     self.feedback = None;
                 }
                 muted_unit(ui, "Mbps");
-
-                ui.add_space(10.0);
-                muted_unit(ui, "GOP");
-                if text_input(ui, &mut self.form.gop_secs, 32.0).changed() {
-                    self.feedback = None;
-                }
-                muted_unit(ui, "s");
 
                 ui.add_space(10.0);
                 muted_unit(ui, "Monitor");
@@ -1025,18 +994,6 @@ impl KroppApp {
                     }
                 }
             });
-
-            field_row(ui, "Prefix", |ui| {
-                if text_input(ui, &mut self.form.filename_prefix, 132.0).changed() {
-                    self.feedback = None;
-                }
-                ui.label(
-                    RichText::new("_YYYYMMDD_HHMMSS.mp4")
-                        .size(10.5)
-                        .monospace()
-                        .color(STATUS_STOPPED),
-                );
-            });
         });
     }
 
@@ -1061,8 +1018,15 @@ impl KroppApp {
                 }
             });
 
-            field_row(ui, "Key", |ui| {
-                if text_input(ui, &mut self.form.hotkey_key, 84.0).changed() {
+            field_row(ui, "Keys", |ui| {
+                if text_input(ui, &mut self.form.hotkey_key, 56.0).changed() {
+                    self.feedback = None;
+                }
+                muted_unit(ui, "+");
+                if text_input(ui, &mut self.form.hotkey_secondary_key, 56.0)
+                    .on_hover_text("Optional 2nd key for chord combo (e.g. L -> Alt+T+L)")
+                    .changed()
+                {
                     self.feedback = None;
                 }
                 ui.add_space(6.0);
@@ -1099,54 +1063,18 @@ impl KroppApp {
 
     fn render_audio_notify_section(&mut self, ui: &mut egui::Ui) {
         section_card(ui, "AUDIO & NOTIFY", |ui| {
-            // Audio enabled + bitrate
-            field_row(ui, "Audio", |ui| {
+            // Microphone enabled (Desktop Audio is always enabled at 192 kbps / 48 kHz)
+            field_row(ui, "Mic", |ui| {
                 if ui
-                    .checkbox(&mut self.form.audio_enabled, "Enabled")
+                    .checkbox(&mut self.form.mic_enabled, "Enabled")
                     .changed()
                 {
                     self.feedback = None;
                 }
-                ui.add_space(8.0);
-                ui.add_enabled_ui(self.form.audio_enabled, |ui| {
-                    for &kbps in AUDIO_BITRATE_PRESETS_KBPS {
-                        let selected = self.form.audio_bitrate_kbps == kbps;
-                        if preset_pill(ui, &kbps.to_string(), selected).clicked() {
-                            self.form.audio_bitrate_kbps = kbps;
-                            self.feedback = None;
-                        }
-                    }
-                    muted_unit(ui, "kbps");
-                });
-            });
-
-            // Sample rate
-            field_row(ui, "Sample Rate", |ui| {
-                ui.add_enabled_ui(self.form.audio_enabled, |ui| {
-                    for &hz in AUDIO_SAMPLE_RATES {
-                        let selected = self.form.audio_sample_rate == hz;
-                        if preset_pill(ui, &format!("{hz} Hz"), selected).clicked() {
-                            self.form.audio_sample_rate = hz;
-                            self.feedback = None;
-                        }
-                    }
-                });
-            });
-
-            // Microphone enabled
-            field_row(ui, "Mic", |ui| {
-                ui.add_enabled_ui(self.form.audio_enabled, |ui| {
-                    if ui
-                        .checkbox(&mut self.form.mic_enabled, "Enabled")
-                        .changed()
-                    {
-                        self.feedback = None;
-                    }
-                });
             });
 
             // Microphone device selector + Refresh
-            let mic_controls_enabled = self.form.audio_enabled && self.form.mic_enabled;
+            let mic_controls_enabled = self.form.mic_enabled;
             let mut refresh_clicked = false;
             field_row(ui, "Mic Device", |ui| {
                 let combo_w = (ui.available_width() - 68.0).max(160.0);
@@ -1185,7 +1113,7 @@ impl KroppApp {
                         });
                 });
 
-                if flat_button(ui, "Refresh", false, self.form.audio_enabled).clicked() {
+                if flat_button(ui, "Refresh", false, true).clicked() {
                     refresh_clicked = true;
                 }
             });
@@ -1196,14 +1124,7 @@ impl KroppApp {
             // Microphone gain slider (0%..200%)
             field_row(ui, "Mic Gain", |ui| {
                 ui.add_enabled_ui(mic_controls_enabled, |ui| {
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.form.mic_volume, 0.0..=2.0)
-                                .show_value(false)
-                                .step_by(0.01),
-                        )
-                        .changed()
-                    {
+                    if black_slider(ui, &mut self.form.mic_volume, 0.0..=2.0, 140.0).changed() {
                         self.feedback = None;
                     }
                     let pct = (self.form.mic_volume * 100.0).round() as u32;
@@ -1216,7 +1137,7 @@ impl KroppApp {
                 });
             });
 
-            // Save chime + volume slider
+            // Save chime + volume slider (plays sample chime on release/click)
             field_row(ui, "Save Chime", |ui| {
                 if ui
                     .checkbox(&mut self.form.chime_enabled, "Enabled")
@@ -1226,15 +1147,14 @@ impl KroppApp {
                 }
                 ui.add_space(8.0);
                 ui.add_enabled_ui(self.form.chime_enabled, |ui| {
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.form.chime_volume, 0.0..=1.0)
-                                .show_value(false)
-                                .step_by(0.01),
-                        )
-                        .changed()
-                    {
+                    let chime_resp =
+                        black_slider(ui, &mut self.form.chime_volume, 0.0..=1.0, 140.0);
+                    if chime_resp.changed() {
                         self.feedback = None;
+                    }
+                    if chime_resp.drag_stopped() || (chime_resp.clicked() && !chime_resp.dragged())
+                    {
+                        kripp_shared::notify::play_save_chime(self.form.chime_volume);
                     }
                     let pct = (self.form.chime_volume * 100.0).round() as u32;
                     ui.label(
@@ -1555,12 +1475,12 @@ impl KroppApp {
                                 );
                                 painter.rect_filled(
                                     pill_rect,
-                                    Rounding::same(3.0),
+                                    Rounding::ZERO,
                                     OVERLAY_PILL_BG,
                                 );
                                 painter.rect_stroke(
                                     pill_rect,
-                                    Rounding::same(3.0),
+                                    Rounding::ZERO,
                                     Stroke::new(1.0_f32, BORDER),
                                 );
                                 painter.galley(pill_rect.min + pad, galley, TEXT_PRIMARY);
@@ -1672,8 +1592,43 @@ impl KroppApp {
                                 });
                             });
 
-                            // Row 2: Source metadata on left + Discord target estimate on right
+                            // Row 2: Audio Mute + Volume bar + Source metadata on left, Discord estimate on right
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let mute_label = if self.clips.preview_muted {
+                                    "Muted"
+                                } else {
+                                    "Mute"
+                                };
+                                if flat_button(ui, mute_label, self.clips.preview_muted, true)
+                                    .clicked()
+                                {
+                                    self.clips.preview_muted = !self.clips.preview_muted;
+                                    self.player.set_muted(self.clips.preview_muted);
+                                }
+                                ui.add_enabled_ui(!self.clips.preview_muted, |ui| {
+                                    if black_slider(
+                                        ui,
+                                        &mut self.clips.preview_volume,
+                                        0.0..=1.0,
+                                        96.0,
+                                    )
+                                    .changed()
+                                    {
+                                        self.player.set_volume(self.clips.preview_volume);
+                                    }
+                                    let vol_pct =
+                                        (self.clips.preview_volume * 100.0).round() as u32;
+                                    ui.label(
+                                        RichText::new(format!("{vol_pct:>3}%"))
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+
+                                ui.label(RichText::new("|").color(BORDER));
+
                                 if let Some(meta) = &self.clips.selected_meta {
                                     let fps = (meta.fps_num as f64 / meta.fps_den.max(1) as f64)
                                         .round() as u32;
@@ -1686,32 +1641,6 @@ impl KroppApp {
                                         .monospace()
                                         .color(TEXT_MUTED),
                                     );
-
-                                    let sel_dur =
-                                        (self.clips.trim_end - self.clips.trim_start).max(0.0);
-                                    let plan = clips::compute_discord_plan(
-                                        meta.width,
-                                        meta.height,
-                                        fps.max(1),
-                                        sel_dur,
-                                        meta.has_audio,
-                                    );
-                                    let mbps = plan.video_bitrate_bps as f64 / 1_000_000.0;
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}x{} {}fps @ {:.1} Mbps (~{})",
-                                                plan.width,
-                                                plan.height,
-                                                plan.target_fps,
-                                                mbps,
-                                                clips::format_mb(plan.projected_size_bytes)
-                                            ))
-                                            .size(10.5)
-                                            .monospace()
-                                            .color(TEXT_MUTED),
-                                        );
-                                    });
                                 } else {
                                     ui.label(
                                         RichText::new(if selected_path_clone.is_some() {

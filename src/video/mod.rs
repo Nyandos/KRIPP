@@ -4,7 +4,7 @@ pub mod encoder;
 use crate::config::VideoConfig;
 use crate::types::{MediaClock, PacketSink};
 use anyhow::{anyhow, Context, Result};
-use capture::{AdaptiveMonitorCapture, FramePacer, VideoSource};
+use capture::{FramePacer, VideoSource, WgcMonitorCapture};
 use encoder::{GpuBgraToNv12Converter, MfH264Encoder};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -36,10 +36,7 @@ impl VideoPipelineHandle {
         &self.encoder_name
     }
 
-    /// Initial capture backend selected at startup (`"DXGI Desktop Duplication"` or
-    /// `"Windows.Graphics.Capture (WGC)"`). Note: the pipeline may automatically
-    /// switch from DXGI to WGC at runtime if an Exclusive Fullscreen game causes
-    /// repeated `DXGI_ERROR_ACCESS_LOST` events.
+    /// Active capture backend (`"Windows.Graphics.Capture (WGC)"`).
     pub fn capture_backend(&self) -> &str {
         &self.capture_backend
     }
@@ -100,11 +97,10 @@ impl Drop for WinRtComGuard {
     }
 }
 
-/// Spawns the dedicated zero-copy monitor capture (DXGI Desktop Duplication with automatic
-/// seamless Windows.Graphics.Capture fallback for Exclusive Fullscreen games) -> GPU
-/// BGRA-to-NV12 -> HW H.264 encoder pipeline.
+/// Spawns the dedicated zero-copy Windows.Graphics.Capture (WGC) monitor capture ->
+/// GPU BGRA-to-NV12 -> HW H.264 encoder pipeline (Windows 11+ borderless).
 ///
-/// Blocks briefly until D3D11, capture, and the Media Foundation H.264 encoder finish
+/// Blocks briefly until D3D11, WGC capture, and the Media Foundation H.264 encoder finish
 /// initializing so startup errors fail fast and [`VideoPipelineHandle::encoder_name`]
 /// is immediately available.
 pub fn spawn_video_pipeline(
@@ -119,7 +115,7 @@ pub fn spawn_video_pipeline(
         sink,
         clock,
         running,
-        move || AdaptiveMonitorCapture::new(monitor_index),
+        move || WgcMonitorCapture::new(monitor_index),
     )
 }
 
@@ -292,10 +288,10 @@ where
 mod tests {
     use super::*;
     use crate::types::{AudioCodecConfig, EncodedAudioPacket, EncodedVideoPacket, VideoCodecConfig};
-    use capture::{AccessLostTracker, WgcMonitorCapture};
+    use capture::WgcMonitorCapture;
     use encoder::{analyze_h264_access_unit, parse_annex_b_nalus};
     use parking_lot::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[test]
     fn annex_b_parser_handles_3_and_4_byte_start_codes() {
@@ -346,55 +342,6 @@ mod tests {
         assert!(parse_annex_b_nalus(&[]).is_empty());
         assert!(parse_annex_b_nalus(&[0x01, 0x02, 0x03]).is_empty());
         assert!(parse_annex_b_nalus(&[0x00, 0x00, 0x01]).is_empty());
-    }
-
-    #[test]
-    fn access_lost_tracker_backoff_rate_limit_and_wgc_fallback() {
-        let mut tracker = AccessLostTracker::with_params(
-            Duration::from_secs(2),
-            3,
-            Duration::from_millis(150),
-            Duration::from_millis(1500),
-            Duration::from_secs(5),
-        );
-        let t0 = Instant::now();
-
-        // Event #1: logs immediately, backs off 150ms, not yet at fallback threshold.
-        let (log1, sup1, fb1) = tracker.record_access_lost(t0);
-        assert!(log1);
-        assert_eq!(sup1, 0);
-        assert!(!fb1);
-        assert!(!tracker.can_retry(t0 + Duration::from_millis(100)));
-        assert!(tracker.can_retry(t0 + Duration::from_millis(150)));
-
-        // Event #2 at +200ms: log suppressed (within 5s), backoff doubles to 300ms.
-        let t1 = t0 + Duration::from_millis(200);
-        let (log2, sup2, fb2) = tracker.record_access_lost(t1);
-        assert!(!log2);
-        assert_eq!(sup2, 0);
-        assert!(!fb2);
-        assert!(!tracker.can_retry(t1 + Duration::from_millis(250)));
-        assert!(tracker.can_retry(t1 + Duration::from_millis(300)));
-
-        // Event #3 at +550ms: log still suppressed, triggers WGC fallback (>= 3 in 2s).
-        let t2 = t0 + Duration::from_millis(550);
-        let (log3, _sup3, fb3) = tracker.record_access_lost(t2);
-        assert!(!log3);
-        assert!(fb3);
-        assert_eq!(tracker.recent_count(t2), 3);
-
-        // After window expires (+3s), old events prune cleanly; after 5s log interval,
-        // next log reports the 2 suppressed events.
-        let t3 = t0 + Duration::from_secs(6);
-        assert_eq!(tracker.recent_count(t3), 0);
-        let (log4, sup4, fb4) = tracker.record_access_lost(t3);
-        assert!(log4);
-        assert_eq!(sup4, 2);
-        assert!(!fb4);
-
-        // Success resets backoff.
-        tracker.record_success();
-        assert!(tracker.can_retry(t3));
     }
 
     #[derive(Default)]
@@ -468,55 +415,6 @@ mod tests {
             );
             prev_pts = pkt.pts_100ns;
         }
-    }
-
-    #[test]
-    fn dxgi_hw_nvenc_captures_real_h264_idr_frames() {
-        let _ = env_logger::Builder::from_env(
-            env_logger::Env::default().default_filter_or("info"),
-        )
-        .is_test(true)
-        .try_init();
-
-        let cfg = VideoConfig {
-            width: 1920,
-            height: 1080,
-            fps: 60,
-            bitrate_bps: 18_000_000,
-            gop_secs: 1,
-            monitor_index: 0,
-            prefer_hardware: true,
-        };
-        let sink = Arc::new(TestSink::default());
-        let clock = MediaClock::new();
-        let running = Arc::new(AtomicBool::new(true));
-
-        let handle = spawn_video_pipeline(cfg, sink.clone(), clock, running.clone())
-            .expect("spawn_video_pipeline should succeed on GTX 1660 Windows 11");
-
-        eprintln!(
-            "[Adaptive] Active backend='{}', encoder='{}' (hardware={}, zero_copy_d3d11={})",
-            handle.capture_backend(),
-            handle.encoder_name(),
-            handle.is_hardware(),
-            handle.uses_zero_copy_d3d11()
-        );
-        assert!(handle.is_hardware(), "expected hardware H.264 MFT (NVENC)");
-        assert!(
-            handle.uses_zero_copy_d3d11(),
-            "expected zero-copy IMFDXGIDeviceManager pipeline"
-        );
-
-        std::thread::sleep(Duration::from_millis(1600));
-        running.store(false, Ordering::Relaxed);
-        handle.join().expect("video pipeline join should succeed cleanly");
-
-        let vcfg = sink
-            .video_config
-            .lock()
-            .clone()
-            .expect("VideoCodecConfig (SPS/PPS) should be extracted");
-        verify_captured_stream("Adaptive", &sink, &vcfg);
     }
 
     #[test]

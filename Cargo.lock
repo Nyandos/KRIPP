@@ -1172,6 +1172,7 @@ dependencies = [
  "eframe",
  "kripp-shared",
  "windows",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
