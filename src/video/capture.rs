@@ -1,9 +1,10 @@
 use anyhow::{anyhow, Context, Result};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Foundation::{TimeSpan, TypedEventHandler};
+use windows::Foundation::{EventRegistrationToken, TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -171,14 +172,51 @@ impl CachedGpuFrame {
         })
     }
 
-    fn reuse_last(&self) -> Option<CapturedFrame> {
+    fn snapshot(&self, is_new_frame: bool) -> Option<CapturedFrame> {
         self.texture.as_ref().map(|tex| CapturedFrame {
             texture: tex.clone(),
             width: self.width,
             height: self.height,
             format: self.format,
-            is_new_frame: false,
+            is_new_frame,
         })
+    }
+}
+
+/// Double-buffered GPU VRAM slot shared between the `CreateFreeThreaded` WGC `FrameArrived`
+/// worker callback (producer) and the 60fps `kripp-video` encoder thread (consumer).
+///
+/// The producer always copies into `slots[1 - front_idx]` and publishes it, while the consumer
+/// clones `slots[front_idx]` under a nanosecond lock — so `FrameArrived` immediately returns
+/// WGC frames (`frame.Close()`) without ever waiting on NVENC or tearing in-flight reads.
+struct SharedFrameState {
+    slots: [CachedGpuFrame; 2],
+    front_idx: usize,
+    has_new_frame: bool,
+    pool_size: SizeInt32,
+    pending_resize: Option<SizeInt32>,
+}
+
+impl SharedFrameState {
+    fn new(pool_size: SizeInt32) -> Self {
+        Self {
+            slots: [CachedGpuFrame::new(), CachedGpuFrame::new()],
+            front_idx: 0,
+            has_new_frame: false,
+            pool_size,
+            pending_resize: None,
+        }
+    }
+
+    fn take_latest(&mut self) -> (Option<CapturedFrame>, Option<SizeInt32>) {
+        let pending_resize = self.pending_resize.take();
+        let is_new = std::mem::replace(&mut self.has_new_frame, false);
+        let frame = self.slots[self.front_idx].snapshot(is_new);
+        (frame, pending_resize)
+    }
+
+    fn has_any_frame(&self) -> bool {
+        self.slots[self.front_idx].texture.is_some()
     }
 }
 
@@ -218,13 +256,15 @@ pub struct WgcMonitorCapture {
     winrt_device: IDirect3DDevice,
     _item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
+    frame_arrived_token: EventRegistrationToken,
     session: GraphicsCaptureSession,
+    session_alive: Arc<AtomicBool>,
     pool_size: SizeInt32,
     border_disabled: bool,
     min_update_interval_applied: bool,
     item_closed: Arc<AtomicBool>,
     last_recreate_attempt: Option<Instant>,
-    cache: CachedGpuFrame,
+    shared_state: Arc<Mutex<SharedFrameState>>,
 }
 
 impl WgcMonitorCapture {
@@ -245,11 +285,32 @@ impl WgcMonitorCapture {
             .cast()
             .context("failed to cast WinRT Direct3D device to IDirect3DDevice")?;
 
-        let (item, frame_pool, session, size, border_disabled, min_update_interval_applied, item_closed) =
-            Self::create_capture_session(&winrt_device, monitor_handle, target_fps)?;
+        let shared_state = Arc::new(Mutex::new(SharedFrameState::new(SizeInt32 {
+            Width: 0,
+            Height: 0,
+        })));
+
+        let (
+            item,
+            frame_pool,
+            frame_arrived_token,
+            session,
+            session_alive,
+            size,
+            border_disabled,
+            min_update_interval_applied,
+            item_closed,
+        ) = Self::create_capture_session(
+            &device,
+            &context,
+            &winrt_device,
+            monitor_handle,
+            target_fps,
+            &shared_state,
+        )?;
 
         log::info!(
-            "Windows.Graphics.Capture (WGC) initialized on monitor {} ({}x{}, buffers={}, borderless={}, min_interval={})",
+            "Windows.Graphics.Capture (WGC) initialized on monitor {} ({}x{}, buffers={}, borderless={}, min_interval={}, callback=FrameArrived)",
             monitor_index,
             size.Width,
             size.Height,
@@ -267,24 +328,31 @@ impl WgcMonitorCapture {
             winrt_device,
             _item: item,
             frame_pool,
+            frame_arrived_token,
             session,
+            session_alive,
             pool_size: size,
             border_disabled,
             min_update_interval_applied,
             item_closed,
             last_recreate_attempt: None,
-            cache: CachedGpuFrame::new(),
+            shared_state,
         })
     }
 
     fn create_capture_session(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
         winrt_device: &IDirect3DDevice,
         monitor_handle: HMONITOR,
         target_fps: u32,
+        shared_state: &Arc<Mutex<SharedFrameState>>,
     ) -> Result<(
         GraphicsCaptureItem,
         Direct3D11CaptureFramePool,
+        EventRegistrationToken,
         GraphicsCaptureSession,
+        Arc<AtomicBool>,
         SizeInt32,
         bool,
         bool,
@@ -304,6 +372,8 @@ impl WgcMonitorCapture {
                 size.Height
             ));
         }
+
+        shared_state.lock().pool_size = size;
 
         let item_closed = Arc::new(AtomicBool::new(false));
         let closed_flag = Arc::clone(&item_closed);
@@ -325,6 +395,27 @@ impl WgcMonitorCapture {
             size,
         )
         .context("Direct3D11CaptureFramePool::CreateFreeThreaded failed")?;
+
+        // Register FrameArrived so every WGC frame is immediately VRAM-copied and returned
+        // (`frame.Close()`) on arrival, keeping the DWM frame pool empty between 60fps ticks.
+        let session_alive = Arc::new(AtomicBool::new(true));
+        let cb_alive = Arc::clone(&session_alive);
+        let cb_state = Arc::clone(shared_state);
+        let cb_device = device.clone();
+        let cb_context = context.clone();
+        let frame_arrived_handler = TypedEventHandler::new(
+            move |sender: &Option<Direct3D11CaptureFramePool>,
+                  _args: &Option<windows::core::IInspectable>| {
+                let Some(pool) = sender.as_ref() else {
+                    return Ok(());
+                };
+                Self::on_frame_arrived(pool, &cb_alive, &cb_state, &cb_device, &cb_context);
+                Ok(())
+            },
+        );
+        let frame_arrived_token = frame_pool
+            .FrameArrived(&frame_arrived_handler)
+            .context("Direct3D11CaptureFramePool::FrameArrived registration failed")?;
 
         let session = frame_pool
             .CreateCaptureSession(&item)
@@ -357,7 +448,9 @@ impl WgcMonitorCapture {
         Ok((
             item,
             frame_pool,
+            frame_arrived_token,
             session,
+            session_alive,
             size,
             border_disabled,
             min_update_interval_applied,
@@ -365,11 +458,95 @@ impl WgcMonitorCapture {
         ))
     }
 
+    /// Free-threaded `FrameArrived` handler: drains queued frames, GPU-copies only the newest
+    /// surface into the back VRAM slot, and immediately calls `frame.Close()` to release the
+    /// buffer back to DWM.
+    fn on_frame_arrived(
+        pool: &Direct3D11CaptureFramePool,
+        session_alive: &AtomicBool,
+        shared_state: &Mutex<SharedFrameState>,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+    ) {
+        let mut latest: Option<Direct3D11CaptureFrame> = None;
+        while let Ok(frame) = pool.TryGetNextFrame() {
+            if let Some(prev) = latest.replace(frame) {
+                let _ = prev.Close();
+            }
+        }
+
+        let Some(frame) = latest else {
+            return;
+        };
+
+        if !session_alive.load(Ordering::Acquire) {
+            let _ = frame.Close();
+            return;
+        }
+
+        let copy_res: Result<()> = (|| {
+            let content_size = frame
+                .ContentSize()
+                .context("Direct3D11CaptureFrame::ContentSize failed")?;
+            let surface = frame
+                .Surface()
+                .context("Direct3D11CaptureFrame::Surface failed")?;
+            let access: IDirect3DDxgiInterfaceAccess = surface
+                .cast()
+                .context("failed to cast WGC surface to IDirect3DDxgiInterfaceAccess")?;
+            let wgc_tex: ID3D11Texture2D = unsafe { access.GetInterface() }
+                .context("IDirect3DDxgiInterfaceAccess::GetInterface(ID3D11Texture2D) failed")?;
+
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                wgc_tex.GetDesc(&mut src_desc);
+            }
+
+            let copy_w = if content_size.Width > 0 {
+                content_size.Width as u32
+            } else {
+                src_desc.Width
+            };
+            let copy_h = if content_size.Height > 0 {
+                content_size.Height as u32
+            } else {
+                src_desc.Height
+            };
+
+            let mut state = shared_state.lock();
+            if content_size.Width > 0
+                && content_size.Height > 0
+                && content_size != state.pool_size
+            {
+                state.pending_resize = Some(content_size);
+            }
+            let back_idx = 1 - state.front_idx;
+            state.slots[back_idx].copy_from_gpu(
+                device,
+                context,
+                &wgc_tex,
+                copy_w,
+                copy_h,
+                &src_desc,
+            )?;
+            state.front_idx = back_idx;
+            state.has_new_frame = true;
+            Ok(())
+        })();
+
+        // Always release the WGC frame back to the pool immediately.
+        let _ = frame.Close();
+
+        if let Err(e) = copy_res {
+            log::debug!("WGC FrameArrived copy skipped: {e:#}");
+        }
+    }
+
     /// Rebuilds the WGC capture session after `GraphicsCaptureItem::Closed` (e.g. monitor
     /// sleep/wake, lock screen, UAC, or display mode switch).
     ///
-    /// Closes the previous session/pool and flushes D3D11 with a settle wait before creating
-    /// the replacement session so DWM never sees two overlapping WGC sessions on the monitor.
+    /// Unregisters `FrameArrived`, closes the previous session/pool, and flushes D3D11 with a
+    /// settle wait before creating the replacement session so DWM never sees overlapping sessions.
     fn try_recreate_session(&mut self) {
         let now = Instant::now();
         if let Some(prev) = self.last_recreate_attempt {
@@ -380,6 +557,8 @@ impl WgcMonitorCapture {
         self.last_recreate_attempt = Some(now);
 
         // Tear down old WGC resources first and wait for DWM/GPU driver to settle.
+        self.session_alive.store(false, Ordering::Release);
+        let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
         unsafe {
@@ -393,11 +572,20 @@ impl WgcMonitorCapture {
             .map(|(_, _, h)| h)
             .unwrap_or(self.monitor_handle);
 
-        match Self::create_capture_session(&self.winrt_device, hmon, self.target_fps) {
+        match Self::create_capture_session(
+            &self.device,
+            &self.context,
+            &self.winrt_device,
+            hmon,
+            self.target_fps,
+            &self.shared_state,
+        ) {
             Ok((
                 item,
                 frame_pool,
+                frame_arrived_token,
                 session,
+                session_alive,
                 size,
                 border_disabled,
                 min_update_interval_applied,
@@ -406,7 +594,9 @@ impl WgcMonitorCapture {
                 self.monitor_handle = hmon;
                 self._item = item;
                 self.frame_pool = frame_pool;
+                self.frame_arrived_token = frame_arrived_token;
                 self.session = session;
+                self.session_alive = session_alive;
                 self.pool_size = size;
                 self.border_disabled = border_disabled;
                 self.min_update_interval_applied = min_update_interval_applied;
@@ -436,18 +626,6 @@ impl WgcMonitorCapture {
     pub fn is_min_update_interval_applied(&self) -> bool {
         self.min_update_interval_applied
     }
-
-    /// Drains all currently queued WGC frames and returns only the newest one, closing
-    /// superseded frames immediately so high-refresh monitors (e.g. 320Hz) never stall the pool.
-    fn drain_latest_frame(&self) -> Option<Direct3D11CaptureFrame> {
-        let mut latest: Option<Direct3D11CaptureFrame> = None;
-        while let Ok(frame) = self.frame_pool.TryGetNextFrame() {
-            if let Some(prev) = latest.replace(frame) {
-                let _ = prev.Close();
-            }
-        }
-        latest
-    }
 }
 
 impl VideoSource for WgcMonitorCapture {
@@ -476,106 +654,53 @@ impl VideoSource for WgcMonitorCapture {
             self.try_recreate_session();
         }
 
-        let mut latest = self.drain_latest_frame();
-
-        // Only wait for a frame if we haven't captured any frame yet (startup).
-        if latest.is_none() && self.cache.texture.is_none() && timeout_ms > 0 {
+        // Only wait for a frame if FrameArrived hasn't delivered the initial frame yet (startup).
+        if timeout_ms > 0 && !self.shared_state.lock().has_any_frame() {
             let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
             while Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(2));
-                latest = self.drain_latest_frame();
-                if latest.is_some() {
+                if self.shared_state.lock().has_any_frame() {
                     break;
                 }
             }
         }
 
-        let Some(frame) = latest else {
-            // Static desktop or no new frame since last tick -> reuse cached VRAM texture for 60fps CFR.
-            return Ok(self.cache.reuse_last());
-        };
-
-        let mut pending_resize: Option<SizeInt32> = None;
-
-        let copy_res: Result<CapturedFrame> = (|| {
-            let content_size = frame
-                .ContentSize()
-                .context("Direct3D11CaptureFrame::ContentSize failed")?;
-
-            if content_size.Width > 0
-                && content_size.Height > 0
-                && content_size != self.pool_size
-            {
-                pending_resize = Some(content_size);
-            }
-
-            let surface = frame
-                .Surface()
-                .context("Direct3D11CaptureFrame::Surface failed")?;
-            let access: IDirect3DDxgiInterfaceAccess = surface
-                .cast()
-                .context("failed to cast WGC surface to IDirect3DDxgiInterfaceAccess")?;
-            let wgc_tex: ID3D11Texture2D = unsafe { access.GetInterface() }
-                .context("IDirect3DDxgiInterfaceAccess::GetInterface(ID3D11Texture2D) failed")?;
-
-            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe {
-                wgc_tex.GetDesc(&mut src_desc);
-            }
-
-            let copy_w = if content_size.Width > 0 {
-                content_size.Width as u32
-            } else {
-                src_desc.Width
-            };
-            let copy_h = if content_size.Height > 0 {
-                content_size.Height as u32
-            } else {
-                src_desc.Height
-            };
-
-            self.cache.copy_from_gpu(
-                &self.device,
-                &self.context,
-                &wgc_tex,
-                copy_w,
-                copy_h,
-                &src_desc,
-            )
-        })();
-
-        // Immediately release frame back to the WGC pool before any pool resize.
-        let _ = frame.Close();
+        let (frame_opt, pending_resize) = self.shared_state.lock().take_latest();
 
         if let Some(new_size) = pending_resize {
-            log::info!(
-                "WGC content size changed {}x{} -> {}x{}; recreating frame pool",
-                self.pool_size.Width,
-                self.pool_size.Height,
-                new_size.Width,
-                new_size.Height
-            );
-            unsafe {
-                self.context.Flush();
+            if new_size != self.pool_size {
+                log::info!(
+                    "WGC content size changed {}x{} -> {}x{}; recreating frame pool",
+                    self.pool_size.Width,
+                    self.pool_size.Height,
+                    new_size.Width,
+                    new_size.Height
+                );
+                unsafe {
+                    self.context.Flush();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                self.frame_pool
+                    .Recreate(
+                        &self.winrt_device,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        WGC_FRAME_POOL_BUFFERS,
+                        new_size,
+                    )
+                    .context("Direct3D11CaptureFramePool::Recreate failed")?;
+                self.pool_size = new_size;
+                self.shared_state.lock().pool_size = new_size;
             }
-            std::thread::sleep(Duration::from_millis(50));
-            self.frame_pool
-                .Recreate(
-                    &self.winrt_device,
-                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    WGC_FRAME_POOL_BUFFERS,
-                    new_size,
-                )
-                .context("Direct3D11CaptureFramePool::Recreate failed")?;
-            self.pool_size = new_size;
         }
 
-        Ok(Some(copy_res?))
+        Ok(frame_opt)
     }
 }
 
 impl Drop for WgcMonitorCapture {
     fn drop(&mut self) {
+        self.session_alive.store(false, Ordering::Release);
+        let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
     }
