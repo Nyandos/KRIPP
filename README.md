@@ -43,6 +43,13 @@ cargo build --release --workspace
 
 The release binaries are output to `target\release\kripp.exe` and `target\release\kropp.exe`. Place them in the same folder so `kropp` can start, stop, and hot-reload `kripp`.
 
+## Known Issues
+
+- **Chromium browser rendering freezes with WGC + Windows MPO**: On some Windows 11 systems (especially high-refresh-rate monitors with NVIDIA GPUs), keeping a `Windows.Graphics.Capture` session active while Chromium-based browsers (Chrome, Brave, Edge) play hardware-accelerated video (e.g., YouTube) or during Discord screen sharing may occasionally freeze the browser's rendering due to a known Windows DWM / Multi-Plane Overlay (MPO) conflict. KRIPP itself remains unaffected.
+  - **Workarounds (environment-side)**:
+    - Disable Windows MPO (`HKLM\SOFTWARE\Microsoft\Windows\Dwm` -> `OverlayTestMode` DWORD = `5`, reboot required), or
+    - Change the browser's ANGLE backend (`chrome://flags/#use-angle` -> `D3D11` or `OpenGL`).
+
 ## License
 
 [MIT](LICENSE)
