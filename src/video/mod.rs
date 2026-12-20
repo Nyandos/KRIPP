@@ -110,12 +110,13 @@ pub fn spawn_video_pipeline(
     running: Arc<AtomicBool>,
 ) -> Result<VideoPipelineHandle> {
     let monitor_index = config.monitor_index;
+    let target_fps = config.fps;
     spawn_video_pipeline_with_factory(
         config,
         sink,
         clock,
         running,
-        move || WgcMonitorCapture::new(monitor_index),
+        move || WgcMonitorCapture::new(monitor_index, target_fps),
     )
 }
 
@@ -418,6 +419,16 @@ mod tests {
     }
 
     #[test]
+    fn min_update_interval_matches_85_percent_of_target_period() {
+        // 60fps -> 16.667ms * 0.85 = 14.166ms (141_666 in 100ns units)
+        assert_eq!(capture::min_update_interval_for_fps(60).Duration, 141_666);
+        // 30fps -> 33.333ms * 0.85 = 28.333ms (283_333 in 100ns units)
+        assert_eq!(capture::min_update_interval_for_fps(30).Duration, 283_333);
+        // 0fps clamped safely to 1fps
+        assert_eq!(capture::min_update_interval_for_fps(0).Duration, 8_500_000);
+    }
+
+    #[test]
     fn wgc_hw_nvenc_captures_real_h264_idr_frames() {
         let _ = env_logger::Builder::from_env(
             env_logger::Env::default().default_filter_or("info"),
@@ -440,6 +451,9 @@ mod tests {
 
         let border_disabled = Arc::new(AtomicBool::new(false));
         let border_flag = border_disabled.clone();
+        let min_interval_applied = Arc::new(AtomicBool::new(false));
+        let min_interval_flag = min_interval_applied.clone();
+        let target_fps = cfg.fps;
 
         let handle = spawn_video_pipeline_with_factory(
             cfg,
@@ -447,17 +461,19 @@ mod tests {
             clock,
             running.clone(),
             move || {
-                let wgc = WgcMonitorCapture::new(0)?;
+                let wgc = WgcMonitorCapture::new(0, target_fps)?;
                 border_flag.store(wgc.is_border_disabled(), Ordering::Relaxed);
+                min_interval_flag.store(wgc.is_min_update_interval_applied(), Ordering::Relaxed);
                 Ok(wgc)
             },
         )
         .expect("WGC + NVENC pipeline should initialize cleanly on Windows 11");
 
         eprintln!(
-            "[WGC] Active backend='{}', borderless={}, encoder='{}' (hardware={}, zero_copy_d3d11={})",
+            "[WGC] Active backend='{}', borderless={}, min_interval={}, encoder='{}' (hardware={}, zero_copy_d3d11={})",
             handle.capture_backend(),
             border_disabled.load(Ordering::Relaxed),
+            min_interval_applied.load(Ordering::Relaxed),
             handle.encoder_name(),
             handle.is_hardware(),
             handle.uses_zero_copy_d3d11()

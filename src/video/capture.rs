@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -182,6 +182,26 @@ impl CachedGpuFrame {
     }
 }
 
+/// Number of frame buffers in the WGC `Direct3D11CaptureFramePool`.
+/// 3 buffers prevent DWM backpressure stalls when Chromium/Discord contend with DWM.
+const WGC_FRAME_POOL_BUFFERS: i32 = 3;
+
+/// Settle delay after closing an old WGC session/pool before recreating it,
+/// giving DWM and the GPU driver time to complete asynchronous teardown.
+const WGC_RECREATE_SETTLE_WAIT: Duration = Duration::from_millis(150);
+
+/// Computes a `GraphicsCaptureSession::MinUpdateInterval` for `target_fps`.
+///
+/// Uses 85% of the target frame interval (e.g. ~14.16ms for 60fps) so DWM throttles
+/// high-refresh monitors (e.g. 320Hz -> ~64Hz) without phase-beating drops against 60Hz VSync.
+pub(crate) fn min_update_interval_for_fps(target_fps: u32) -> TimeSpan {
+    let fps = target_fps.max(1) as i64;
+    let duration_100ns = ((10_000_000i64 * 85) / (100 * fps)).max(1);
+    TimeSpan {
+        Duration: duration_100ns,
+    }
+}
+
 /// Zero-copy Windows.Graphics.Capture (WGC) monitor capturer using
 /// `IGraphicsCaptureItemInterop::CreateForMonitor` + `Direct3D11CaptureFramePool::CreateFreeThreaded`
 /// + `IDirect3DDxgiInterfaceAccess`, sharing the exact same `ID3D11Device` as the GPU encoder.
@@ -191,6 +211,7 @@ impl CachedGpuFrame {
 /// session recovery on OS `GraphicsCaptureItem::Closed` events (sleep/lock/mode-switch).
 pub struct WgcMonitorCapture {
     monitor_index: u32,
+    target_fps: u32,
     monitor_handle: HMONITOR,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -200,6 +221,7 @@ pub struct WgcMonitorCapture {
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
     border_disabled: bool,
+    min_update_interval_applied: bool,
     item_closed: Arc<AtomicBool>,
     last_recreate_attempt: Option<Instant>,
     cache: CachedGpuFrame,
@@ -208,7 +230,8 @@ pub struct WgcMonitorCapture {
 impl WgcMonitorCapture {
     /// Creates a WGC monitor capturer on `monitor_index` (`0` = primary),
     /// creating a multithread-protected D3D11 device on the monitor's GPU adapter.
-    pub fn new(monitor_index: u32) -> Result<Self> {
+    pub fn new(monitor_index: u32, target_fps: u32) -> Result<Self> {
+        let target_fps = target_fps.max(1);
         let (adapter, output) = find_adapter_and_output(monitor_index)?;
         let (_w, _h, monitor_handle) = get_output_info(&output)?;
         let (device, context) = create_multithreaded_d3d11_device(&adapter)?;
@@ -222,19 +245,22 @@ impl WgcMonitorCapture {
             .cast()
             .context("failed to cast WinRT Direct3D device to IDirect3DDevice")?;
 
-        let (item, frame_pool, session, size, border_disabled, item_closed) =
-            Self::create_capture_session(&winrt_device, monitor_handle)?;
+        let (item, frame_pool, session, size, border_disabled, min_update_interval_applied, item_closed) =
+            Self::create_capture_session(&winrt_device, monitor_handle, target_fps)?;
 
         log::info!(
-            "Windows.Graphics.Capture (WGC) initialized on monitor {} ({}x{}, borderless={})",
+            "Windows.Graphics.Capture (WGC) initialized on monitor {} ({}x{}, buffers={}, borderless={}, min_interval={})",
             monitor_index,
             size.Width,
             size.Height,
-            border_disabled
+            WGC_FRAME_POOL_BUFFERS,
+            border_disabled,
+            min_update_interval_applied
         );
 
         Ok(Self {
             monitor_index,
+            target_fps,
             monitor_handle,
             device,
             context,
@@ -244,6 +270,7 @@ impl WgcMonitorCapture {
             session,
             pool_size: size,
             border_disabled,
+            min_update_interval_applied,
             item_closed,
             last_recreate_attempt: None,
             cache: CachedGpuFrame::new(),
@@ -253,11 +280,13 @@ impl WgcMonitorCapture {
     fn create_capture_session(
         winrt_device: &IDirect3DDevice,
         monitor_handle: HMONITOR,
+        target_fps: u32,
     ) -> Result<(
         GraphicsCaptureItem,
         Direct3D11CaptureFramePool,
         GraphicsCaptureSession,
         SizeInt32,
+        bool,
         bool,
         Arc<AtomicBool>,
     )> {
@@ -292,7 +321,7 @@ impl WgcMonitorCapture {
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            WGC_FRAME_POOL_BUFFERS,
             size,
         )
         .context("Direct3D11CaptureFramePool::CreateFreeThreaded failed")?;
@@ -311,15 +340,36 @@ impl WgcMonitorCapture {
         };
         let _ = session.SetIsCursorCaptureEnabled(true);
 
+        // Throttle DWM frame notifications on high-refresh monitors (Windows 11 24H2 / SDK 26100+).
+        let interval = min_update_interval_for_fps(target_fps);
+        let min_update_interval_applied = match session.SetMinUpdateInterval(interval) {
+            Ok(()) => true,
+            Err(e) => {
+                log::debug!("WGC SetMinUpdateInterval not supported on this OS build: {e:?}");
+                false
+            }
+        };
+
         session
             .StartCapture()
             .context("GraphicsCaptureSession::StartCapture failed")?;
 
-        Ok((item, frame_pool, session, size, border_disabled, item_closed))
+        Ok((
+            item,
+            frame_pool,
+            session,
+            size,
+            border_disabled,
+            min_update_interval_applied,
+            item_closed,
+        ))
     }
 
     /// Rebuilds the WGC capture session after `GraphicsCaptureItem::Closed` (e.g. monitor
     /// sleep/wake, lock screen, UAC, or display mode switch).
+    ///
+    /// Closes the previous session/pool and flushes D3D11 with a settle wait before creating
+    /// the replacement session so DWM never sees two overlapping WGC sessions on the monitor.
     fn try_recreate_session(&mut self) {
         let now = Instant::now();
         if let Some(prev) = self.last_recreate_attempt {
@@ -329,28 +379,44 @@ impl WgcMonitorCapture {
         }
         self.last_recreate_attempt = Some(now);
 
+        // Tear down old WGC resources first and wait for DWM/GPU driver to settle.
+        let _ = self.session.Close();
+        let _ = self.frame_pool.Close();
+        unsafe {
+            self.context.Flush();
+        }
+        std::thread::sleep(WGC_RECREATE_SETTLE_WAIT);
+
         let hmon = find_adapter_and_output(self.monitor_index)
             .ok()
             .and_then(|(_, out)| get_output_info(&out).ok())
             .map(|(_, _, h)| h)
             .unwrap_or(self.monitor_handle);
 
-        match Self::create_capture_session(&self.winrt_device, hmon) {
-            Ok((item, frame_pool, session, size, border_disabled, item_closed)) => {
-                let _ = self.session.Close();
-                let _ = self.frame_pool.Close();
+        match Self::create_capture_session(&self.winrt_device, hmon, self.target_fps) {
+            Ok((
+                item,
+                frame_pool,
+                session,
+                size,
+                border_disabled,
+                min_update_interval_applied,
+                item_closed,
+            )) => {
                 self.monitor_handle = hmon;
                 self._item = item;
                 self.frame_pool = frame_pool;
                 self.session = session;
                 self.pool_size = size;
                 self.border_disabled = border_disabled;
+                self.min_update_interval_applied = min_update_interval_applied;
                 self.item_closed = item_closed;
                 log::info!(
-                    "WGC session closed by OS (sleep/lock/mode-switch); recreated seamlessly ({}x{}, borderless={})",
+                    "WGC session closed by OS (sleep/lock/mode-switch); recreated seamlessly ({}x{}, borderless={}, min_interval={})",
                     size.Width,
                     size.Height,
-                    border_disabled
+                    border_disabled,
+                    min_update_interval_applied
                 );
             }
             Err(e) => {
@@ -364,6 +430,11 @@ impl WgcMonitorCapture {
     /// True if `GraphicsCaptureSession::SetIsBorderRequired(false)` succeeded (no yellow border).
     pub fn is_border_disabled(&self) -> bool {
         self.border_disabled
+    }
+
+    /// True if `GraphicsCaptureSession::SetMinUpdateInterval` succeeded (Win11 24H2+).
+    pub fn is_min_update_interval_applied(&self) -> bool {
+        self.min_update_interval_applied
     }
 
     /// Drains all currently queued WGC frames and returns only the newest one, closing
@@ -424,32 +495,18 @@ impl VideoSource for WgcMonitorCapture {
             return Ok(self.cache.reuse_last());
         };
 
+        let mut pending_resize: Option<SizeInt32> = None;
+
         let copy_res: Result<CapturedFrame> = (|| {
             let content_size = frame
                 .ContentSize()
                 .context("Direct3D11CaptureFrame::ContentSize failed")?;
 
-            // Recreate pool seamlessly if the monitor/game changed resolution.
             if content_size.Width > 0
                 && content_size.Height > 0
                 && content_size != self.pool_size
             {
-                log::info!(
-                    "WGC content size changed {}x{} -> {}x{}; recreating frame pool",
-                    self.pool_size.Width,
-                    self.pool_size.Height,
-                    content_size.Width,
-                    content_size.Height
-                );
-                self.frame_pool
-                    .Recreate(
-                        &self.winrt_device,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
-                        content_size,
-                    )
-                    .context("Direct3D11CaptureFramePool::Recreate failed")?;
-                self.pool_size = content_size;
+                pending_resize = Some(content_size);
             }
 
             let surface = frame
@@ -487,8 +544,31 @@ impl VideoSource for WgcMonitorCapture {
             )
         })();
 
-        // Immediately release frame back to the WGC pool.
+        // Immediately release frame back to the WGC pool before any pool resize.
         let _ = frame.Close();
+
+        if let Some(new_size) = pending_resize {
+            log::info!(
+                "WGC content size changed {}x{} -> {}x{}; recreating frame pool",
+                self.pool_size.Width,
+                self.pool_size.Height,
+                new_size.Width,
+                new_size.Height
+            );
+            unsafe {
+                self.context.Flush();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            self.frame_pool
+                .Recreate(
+                    &self.winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    WGC_FRAME_POOL_BUFFERS,
+                    new_size,
+                )
+                .context("Direct3D11CaptureFramePool::Recreate failed")?;
+            self.pool_size = new_size;
+        }
 
         Ok(Some(copy_res?))
     }
